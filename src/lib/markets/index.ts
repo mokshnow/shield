@@ -8,10 +8,16 @@ import {
   parseDollars,
 } from "@/lib/kalshi/client";
 import { cleanKalshiText, kalshiDisplayTitle } from "@/lib/kalshi/titles";
+import { cacheDir } from "@/lib/dataPath";
 import type { IndexedMarket, MarketIndex } from "./types";
 
-const CACHE_DIR = path.join(process.cwd(), "data", "cache");
-const INDEX_PATH = path.join(CACHE_DIR, "market-index.json");
+function getCacheDir(): string {
+  return cacheDir();
+}
+
+function getIndexPath(): string {
+  return path.join(getCacheDir(), "market-index.json");
+}
 
 /** Categories useful for business hedging. Sports/entertainment are noisy. */
 const HEDGE_CATEGORIES = new Set([
@@ -325,8 +331,8 @@ export async function syncMarketIndex(options?: {
     markets: trimmed,
   };
 
-  await fs.mkdir(CACHE_DIR, { recursive: true });
-  await fs.writeFile(INDEX_PATH, JSON.stringify(index), "utf8");
+  await fs.mkdir(getCacheDir(), { recursive: true });
+  await fs.writeFile(getIndexPath(), JSON.stringify(index), "utf8");
   memoryIndex = index;
   return index;
 }
@@ -335,7 +341,7 @@ export async function loadMarketIndex(): Promise<MarketIndex | null> {
   if (memoryIndex) return memoryIndex;
 
   try {
-    const raw = await fs.readFile(INDEX_PATH, "utf8");
+    const raw = await fs.readFile(getIndexPath(), "utf8");
     const parsed = JSON.parse(raw) as MarketIndex;
     memoryIndex = parsed;
     return parsed;
@@ -361,7 +367,7 @@ export async function ensureMarketIndex(): Promise<MarketIndex> {
 }
 
 export async function saveMarketIndex(index: MarketIndex): Promise<void> {
-  await fs.mkdir(CACHE_DIR, { recursive: true });
-  await fs.writeFile(INDEX_PATH, JSON.stringify(index), "utf8");
+  await fs.mkdir(getCacheDir(), { recursive: true });
+  await fs.writeFile(getIndexPath(), JSON.stringify(index), "utf8");
   memoryIndex = index;
 }
