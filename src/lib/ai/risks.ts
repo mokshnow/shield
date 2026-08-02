@@ -1,0 +1,484 @@
+import { z } from "zod";
+import { getChatModel, getOpenAI, hasLlmKey } from "./client";
+
+export const RiskFactorSchema = z.object({
+  name: z.string(),
+  description: z.string(),
+  hurtIf: z.string().describe("What outcome hurts the business"),
+  searchQuery: z.string().describe("Keywords to find Kalshi markets for this risk"),
+  severity: z.enum(["high", "medium", "low"]),
+});
+
+export const RiskExtractionSchema = z.object({
+  businessSummary: z.string(),
+  risks: z.array(RiskFactorSchema).min(2).max(6),
+});
+
+export type RiskExtraction = z.infer<typeof RiskExtractionSchema>;
+export type RiskFactor = z.infer<typeof RiskFactorSchema>;
+
+const SMALL_WORDS = new Set(["and", "or", "of", "the", "a", "an", "&"]);
+
+function titleCaseRisk(s: string): string {
+  const words = s.replace(/\s+/g, " ").trim().split(" ");
+  return words
+    .map((w, i) => {
+      const lower = w.toLowerCase();
+      if (lower === "&") return "&";
+      if (i > 0 && SMALL_WORDS.has(lower)) return lower;
+      return lower.charAt(0).toUpperCase() + lower.slice(1);
+    })
+    .join(" ");
+}
+
+function cleanThing(raw: string): string {
+  return raw
+    .replace(/\b(commodity|supply(?:\s+chain)?|input|wholesale|retail)\b/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Plain shop-owner titles for any scenario.
+ * Format: "{Thing} Prices Rise", "{Thing} Costs Rise", "Heavy Rain", "Cold Weather", etc.
+ */
+export function simplifyRiskName(name: string, location?: string): string {
+  let n = name.trim().replace(/\s+/g, " ");
+  // Strip severity even when glued (e.g. Spikehigh)
+  n = n.replace(/(?:\s+|-)?(high|medium|low)\s*$/i, "").trim();
+  n = n.replace(/(high|medium|low)$/i, "").trim();
+
+  if (location?.trim()) {
+    const loc = location.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    n = n.replace(new RegExp(`^${loc}[,:]?\\s+`, "i"), "");
+  }
+  n = n.replace(
+    /^(NYC|New York(?:\s+City)?|Los Angeles|LA|Chicago|Austin|Houston|Dallas|Miami|Seattle|Boston|SF|San Francisco|Texas|California|Florida|US|U\.S\.)[,:]?\s+/i,
+    "",
+  );
+
+  // Exact / near-exact preferred titles (match the whole name)
+  const replacements: [RegExp, string][] = [
+    [/^coffee(?:\s+bean)?(?:\s+commodity)?(?:\s+prices?)?(?:\s+(?:spike|surge|increase|rise))?$/i, "Coffee Bean Prices Rise"],
+    [/^food\s*(?:&|and)\s*dairy(?:\s+supply)?(?:\s+inflation)?(?:\s+(?:spike|surge))?$/i, "Food Costs Rise"],
+    [/^food(?:\s+supply)?(?:\s+(?:inflation|costs?|prices?))?(?:\s+(?:spike|surge|rise))?$/i, "Food Costs Rise"],
+    [/^dairy(?:\s+(?:price|cost|supply|inflation)s?)?(?:\s+(?:spike|surge|rise))?$/i, "Dairy Costs Rise"],
+    [/^heavy\s+rainfall(?:\s*(?:&|and)\s*inclement\s+weather)?$/i, "Heavy Rain & Inclement Weather"],
+    [/^rainfall(?:\s*(?:&|and)\s*inclement\s+weather)$/i, "Heavy Rain & Inclement Weather"],
+    [/^inclement\s+weather$/i, "Inclement Weather"],
+    [/^heavy\s+rain(?:fall)?$/i, "Heavy Rain"],
+    [/^rain(?:\s+(?:slows\s+demand|keeps\s+customers\s+home))?$/i, "Heavy Rain"],
+    [/^cold(?:\s+or\s+rainy)?\s+weather$/i, "Cold Weather"],
+    [/^(?:heat(?:\s+wave)?|extreme\s+heat|hot\s+weather)$/i, "Hot Weather"],
+    [/^(?:extreme|severe|bad)\s+weather$/i, "Bad Weather"],
+    [/^floating[- ]rate(?:\s+(?:loan|debt))?\s+costs?$/i, "Interest Rates Rise"],
+    [/^fed(?:eral\s+reserve)?(?:\s+interest)?\s+rate\s+hike$/i, "Fed Rate Hike"],
+    [/^interest\s+rates?\s+(?:hike|rise|increase)$/i, "Interest Rates Rise"],
+    [/^loan\s+rates?\s+(?:hike|rise|increase)?$/i, "Interest Rates Rise"],
+    [/^diesel(?:\s+fuel)?(?:\s+prices?)?(?:\s+(?:spike|surge|rise|increase))?$/i, "Diesel Prices Rise"],
+    [/^fuel(?:\s+prices?)?(?:\s+(?:spike|surge|rise|increase))?$/i, "Fuel Prices Rise"],
+    [/^gas(?:oline)?(?:\s+prices?)?(?:\s+(?:spike|surge|rise|increase))?$/i, "Gas Prices Rise"],
+    [/^(?:crude\s+)?oil(?:\s+prices?)?(?:\s+(?:spike|surge|rise|increase))?$/i, "Oil Prices Rise"],
+    [/^brent(?:\s+crude)?(?:\s+prices?)?(?:\s+(?:spike|surge|rise))?$/i, "Oil Prices Rise"],
+    [/^natural\s+gas(?:\s+prices?)?(?:\s+(?:spike|surge|rise))?$/i, "Natural Gas Prices Rise"],
+    [/^energy(?:\s+(?:prices?|costs?))?(?:\s+(?:spike|surge|rise|increase))?$/i, "Energy Costs Rise"],
+    [/^(?:electric(?:ity)?|utility|power)(?:\s+(?:prices?|costs?|bills?))?(?:\s+(?:spike|surge|rise))?$/i, "Energy Costs Rise"],
+    [/^gold(?:\s+prices?)?(?:\s+(?:spike|surge|rise|fall|move))?$/i, "Gold Prices Move"],
+    [/^copper(?:\s+prices?)?(?:\s+(?:spike|surge|rise))?$/i, "Copper Prices Rise"],
+    [/^(?:eur\/?usd|euro\s+(?:appreciation|strength(?:ens)?|rises?))$/i, "Euro Strengthens"],
+    [/^(?:usd\/?jpy|yen\s+(?:appreciation|strength(?:ens)?|rises?))$/i, "Yen Strengthens"],
+    [/^(?:gbp\/?usd|pound\s+(?:appreciation|strength(?:ens)?|rises?))$/i, "Pound Strengthens"],
+    [/^dollar\s+(?:appreciation|strength(?:ens)?|rises?)$/i, "Dollar Strengthens"],
+    [/^(?:fx\s+(?:volatility|risk|moves?)|currency\s+(?:moves?\s+)?against\s+you|adverse\s+fx)$/i, "Currency Against You"],
+    [/^(?:demand\s+(?:slowdown|decline|drop|weakness)|fewer\s+customers|recession\s+risk)$/i, "Fewer Customers"],
+    [/^unemployment\s+(?:rise|increase|spike)$/i, "Unemployment Rises"],
+  ];
+
+  for (const [pattern, replacement] of replacements) {
+    if (pattern.test(n)) return replacement;
+  }
+
+  // Generic formula: "{Thing} (commodity) price(s) spike/surge/…" → "{Thing} Prices Rise/Fall"
+  const laborOrCostInflation = n.match(
+    /^(.+?)\s+costs?\s+inflation(?:\s+(?:spike|surge|rise))?$/i,
+  );
+  if (laborOrCostInflation) {
+    const thing = cleanThing(laborOrCostInflation[1]);
+    if (thing) return titleCaseRisk(`${thing} Costs Rise`);
+  }
+  const priceUp = n.match(
+    /^(.+?)\s+(?:commodity\s+)?(?:prices?|costs?)\s+(?:spike|surge|increase|rise|escalation)$/i,
+  );
+  if (priceUp) {
+    const thing = cleanThing(priceUp[1]);
+    if (thing) {
+      // Prefer the commodity word when business context is prepended (e.g. "Trucking Fuel")
+      const commodity = thing.match(
+        /\b(fuel|diesel|gas|gasoline|oil|coffee(?:\s+beans?)?|wheat|corn|copper|gold|dairy|food|labor|milk|energy|electric(?:ity)?|power)\b/i,
+      );
+          const label = commodity ? commodity[1] : thing;
+          const isCost = /labor|wage|payroll|food|dairy|milk|energy|electric|utility|power/i.test(
+            label,
+          );
+      return titleCaseRisk(`${label} ${isCost ? "Costs" : "Prices"} Rise`);
+    }
+  }
+  const priceDown = n.match(
+    /^(.+?)\s+(?:commodity\s+)?(?:prices?|costs?)\s+(?:drop|fall|decline|crash|collapse)$/i,
+  );
+  if (priceDown) {
+    const thing = cleanThing(priceDown[1]);
+    if (thing) return titleCaseRisk(`${thing} Prices Fall`);
+  }
+  const inflation = n.match(
+    /^(.+?)\s+(?:supply\s+)?(?:chain\s+)?inflation(?:\s+(?:spike|surge))?$/i,
+  );
+  if (inflation) {
+    const thing = cleanThing(inflation[1]).replace(/\bcosts?\b/gi, "").trim();
+    if (thing) return titleCaseRisk(`${thing} Costs Rise`);
+  }
+
+  // Fallback jargon cleanup for anything else
+  n = n
+    .replace(/\bcommodity\b/gi, "")
+    .replace(/\bsupply(?:\s+chain)?\b/gi, "")
+    .replace(/\b(spike|surge|escalation|increase)\b/gi, "Rise")
+    .replace(/\b(drop|decline|crash|collapse)\b/gi, "Fall")
+    .replace(/\binflation\b/gi, "Costs")
+    .replace(/\brainfall\b/gi, "Rain")
+    .replace(/\bappreciation\b/gi, "Strengthens")
+    .replace(/\bdepreciation\b/gi, "Weakens")
+    .replace(/\bvolatility\b/gi, "Moves")
+    .replace(/\b(fomc|effr|cpi|ppi|pce)\b/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  // Cap length: keep first ~6 words
+  const parts = n.split(" ").filter(Boolean);
+  if (parts.length > 6) n = parts.slice(0, 6).join(" ");
+
+  return titleCaseRisk(n);
+}
+
+function simplifyRiskDescription(description: string): string {
+  let d = description.replace(/\s+/g, " ").trim();
+  // Keep one short sentence
+  const sentence = d.split(/(?<=[.!?])\s+/)[0] || d;
+  d = sentence.replace(/\s+/g, " ").trim();
+  if (d.length > 90) d = `${d.slice(0, 87).replace(/\s+\S*$/, "")}…`;
+  return d;
+}
+
+function normalizeRiskExtraction(data: RiskExtraction, location?: string): RiskExtraction {
+  return {
+    ...data,
+    risks: data.risks.map((r) => ({
+      ...r,
+      name: simplifyRiskName(r.name, location),
+      description: simplifyRiskDescription(r.description),
+    })),
+  };
+}
+
+function heuristicRisks(input: {
+  business: string;
+  location?: string;
+}): RiskExtraction {
+  const text = `${input.business} ${input.location || ""}`.toLowerCase();
+  const risks: RiskExtraction["risks"] = [];
+
+  if (
+    /weather|heat|cold|rain|storm|hurricane|outdoor|venue|farm|agricultur|construction|hotel|tourism|wedding|ice cream|scoop|parlor|food service|restaurant|coffee|cafe|café/.test(
+      text,
+    )
+  ) {
+    const loc = input.location || "";
+    const coldSensitive = /ice cream|gelato|soft serve|outdoor|patio|beach|pool/.test(text);
+    const rainSensitive = /rain|car wash|precip|coffee|cafe|café|restaurant/.test(text);
+    if (coldSensitive) {
+      risks.push({
+        name: "Cold Weather",
+        description: "People buy less when it's cold.",
+        hurtIf: "temperatures stay cold",
+        searchQuery: `low temperature cold weather below 50 ${loc} NYC New York temperature`,
+        severity: "high",
+      });
+    }
+    if (rainSensitive || !coldSensitive) {
+      risks.push({
+        name: coldSensitive
+          ? "Heavy Rain"
+          : rainSensitive
+            ? "Heavy Rain & Inclement Weather"
+            : "Bad Weather",
+        description: coldSensitive ? "Wet days cut walk-in traffic." : "Bad weather reduces customers.",
+        hurtIf: "heavy rain or bad weather",
+        searchQuery: rainSensitive
+          ? `rain rainfall precipitation inches ${loc} NYC New York monthly rain KXRAINNYCM`
+          : `high temperature heat hurricane storm weather climate ${loc}`,
+        severity: "high",
+      });
+    }
+  }
+
+  if (/coffee|cafe|café/.test(text)) {
+    risks.push({
+      name: "Coffee Bean Prices Rise",
+      description: "Higher bean costs squeeze margins.",
+      hurtIf: "coffee commodity prices rise",
+      searchQuery: "coffee KXCOFFEEMON coffee bean price",
+      severity: "high",
+    });
+    risks.push({
+      name: "Food Costs Rise",
+      description: "Milk and food inputs get more expensive.",
+      hurtIf: "food or dairy prices rise",
+      searchQuery: "dairy milk food grocery coffee corn",
+      severity: "medium",
+    });
+  }
+
+  // Utilities / HVAC / equipment — cafes, restaurants, car washes, cold storage, etc.
+  if (
+    /coffee|cafe|café|restaurant|food service|ice cream|gelato|car wash|laundry|hotel|motel|gym|warehouse|cold storage|refrigerat|bakery|brewery|manufactur|data center|truck|fleet/.test(
+      text,
+    ) ||
+    /energy|electric|utility|power bill|hvac|heating|cooling/.test(text)
+  ) {
+    risks.push({
+      name: "Energy Costs Rise",
+      description: "Higher power and gas bills cut into profit.",
+      hurtIf: "energy, electricity, or natural gas prices rise",
+      searchQuery: "natural gas KXNATGASMON energy oil Brent WTI electricity utility power",
+      severity: "medium",
+    });
+  }
+
+  if (
+    risks.length === 0 ||
+    /import|export|tariff|shipping|manufactur|retail|restaurant|hotel|recession|demand|cyclical|venue|wedding|hospitality|tourism|ice cream|food/.test(
+      text,
+    )
+  ) {
+    if (!/coffee|cafe|café/.test(text)) {
+      risks.push({
+        name: "Fewer Customers",
+        description: "Fewer customers means lower revenue.",
+        hurtIf: "recession or rising unemployment",
+        searchQuery: "recession unemployment GDP consumer demand",
+        severity: "high",
+      });
+    }
+  }
+
+  // Most brick-and-mortar SMBs carry a mortgage or floating-rate loan
+  const smbWithDebt =
+    /coffee|cafe|café|restaurant|food service|ice cream|gelato|car wash|laundry|hotel|motel|gym|bakery|brewery|retail|shop|store|salon|barbershop|bar|pub|venue|wedding|warehouse|office|clinic|dental|truck|fleet|manufactur/.test(
+      text,
+    );
+  if (
+    smbWithDebt ||
+    /rate|mortgage|loan|credit|bank|financ|housing|real estate|interest|fed hike|floating/.test(text)
+  ) {
+    risks.push({
+      name: "Interest Rates Rise",
+      description: "Floating mortgage or loan payments go up.",
+      hurtIf: "Fed rate hike or higher floating interest payments",
+      searchQuery:
+        "Fed rate hike FOMC decision KXFEDDECISION FEDHIKE EFFR federal funds interest rates meeting floating mortgage",
+      severity: "medium",
+    });
+  }
+
+  if (
+    /fx|forex|currency|exchange rate|euro|yen|peso|usd\/|eur\/|jpy|gbp|cny|rmb|import|export|overseas|foreign|dollar/.test(
+      text,
+    )
+  ) {
+    const pairHints: string[] = [];
+    if (/euro|eur\b|europe/.test(text)) pairHints.push("EURUSD EUR/USD euro");
+    if (/yen|jpy|japan/.test(text)) pairHints.push("USDJPY USD/JPY yen");
+    if (/pound|gbp|uk|britain/.test(text)) pairHints.push("GBPUSD GBP/USD pound");
+    if (/peso|mexico|mxn/.test(text)) pairHints.push("peso FXPESO USD/MXN");
+    if (/yuan|cny|rmb|china/.test(text)) pairHints.push("CNY USD/RMB yuan");
+    if (/aud|australia/.test(text)) pairHints.push("AUDUSD AUD/USD");
+    risks.push({
+      name: /euro|eur\b/.test(text)
+        ? "Euro Strengthens"
+        : /yen|jpy/.test(text)
+          ? "Yen Strengthens"
+          : "Currency Against You",
+      description: "FX moves change what you pay or earn abroad.",
+      hurtIf: /strong(er)? dollar|usd rise|dollar up|yen fall|euro fall|currency weak/.test(text)
+        ? "USD strengthens or foreign currency weakens against the dollar"
+        : /weak(er)? dollar|usd fall|dollar down|yen rise|euro rise|currency strong/.test(text)
+          ? "USD weakens or foreign currency strengthens against the dollar"
+          : "Adverse FX move versus the dollar",
+      searchQuery:
+        pairHints.join(" ") ||
+        "EURUSD USDJPY GBPUSD FX forex exchange rate currency euro yen pound",
+      severity: "high",
+    });
+  }
+
+  if (
+    /commodity|commodities|oil|brent|wti|crude|gas price|gasoline|diesel|fuel|gold|silver|copper|corn|wheat|nat ?gas|natural gas|jet fuel|energy price/.test(
+      text,
+    ) &&
+    !/coffee|cafe|café/.test(text)
+  ) {
+    const cmdHints: string[] = [];
+    if (/brent/.test(text)) cmdHints.push("Brent KXBRENTMON crude oil");
+    if (/wti|crude|oil/.test(text)) cmdHints.push("WTI KXWTI crude oil");
+    if (/gas price|gasoline|fuel|petrol/.test(text)) cmdHints.push("gas price KXAAAGASW gasoline");
+    if (/diesel/.test(text)) cmdHints.push("diesel KXDIESELD");
+    if (/gold/.test(text)) cmdHints.push("gold KXGOLDMON");
+    if (/silver/.test(text)) cmdHints.push("silver KXSILVERMON");
+    if (/copper/.test(text)) cmdHints.push("copper KXCOPPERMON");
+    if (/corn|grain|agricultur/.test(text)) cmdHints.push("corn KXCORNMON");
+    if (/nat ?gas|natural gas/.test(text)) cmdHints.push("natural gas KXNATGASMON");
+    const cmdName = /diesel/.test(text)
+      ? "Diesel Prices Rise"
+      : /gas price|gasoline|fuel|petrol/.test(text)
+        ? "Fuel Prices Rise"
+        : /oil|brent|wti|crude/.test(text)
+          ? "Oil Prices Rise"
+          : /copper/.test(text)
+            ? "Copper Prices Rise"
+            : /gold/.test(text)
+              ? "Gold Prices Move"
+              : /nat ?gas|natural gas/.test(text)
+                ? "Natural Gas Prices Rise"
+                : "Input Prices Rise";
+    risks.push({
+      name: cmdName,
+      description: "Higher input prices squeeze margins.",
+      hurtIf: /price (go |goes |going )?up|cost(s)? rise|more expensive|higher oil|higher gas/.test(text)
+        ? "Commodity prices rise"
+        : /price (go |goes |going )?down|cheaper|lower oil|crash/.test(text)
+          ? "Commodity prices fall"
+          : "Adverse commodity price move",
+      searchQuery:
+        cmdHints.join(" ") || "oil Brent WTI gold copper gasoline diesel commodity price",
+      severity: "high",
+    });
+  }
+
+  if (risks.length === 0) {
+    risks.push({
+      name: "Fewer Customers",
+      description: "Fewer customers means lower revenue.",
+      hurtIf: "recession or rising unemployment",
+      searchQuery: "recession unemployment GDP consumer demand",
+      severity: "high",
+    });
+  }
+
+  return normalizeRiskExtraction(
+    {
+      businessSummary: input.business.slice(0, 200),
+      risks: risks.slice(0, 5),
+    },
+    input.location,
+  );
+}
+
+export async function extractRisks(input: {
+  business: string;
+  location?: string;
+  horizon?: string;
+  notional: number;
+}): Promise<RiskExtraction> {
+  if (!hasLlmKey()) {
+    return heuristicRisks(input);
+  }
+
+  const client = getOpenAI();
+  const prompt = `You are the risk brain for Shield. A user describes ANY business; you list the major risks that matter for that business so we can find Kalshi hedges.
+
+Think from scratch for THIS business — do not use a fixed industry template. Ask: what can materially hurt revenue or margins over the horizon?
+
+Scan every category below and INCLUDE each one that clearly applies (skip ones that do not):
+1. Key inputs they buy (beans, food, fuel, parts, commodities, materials)
+2. Energy / utilities (electricity, natural gas, HVAC, power-heavy ops)
+3. Weather / foot traffic (rain, cold, heat, storms — if location or walk-ins matter)
+4. Customer demand (recession, unemployment, fewer customers)
+5. Financing / rates — INCLUDE for most SMBs (cafes, restaurants, car washes, shops, hotels, etc.). Many carry a mortgage or floating-rate loan; Fed hikes raise payments. Skip only for businesses that clearly have no property/debt exposure.
+6. FX / currency (imports, exports, overseas costs or revenue)
+7. Labor costs (if staffing is a big cost)
+8. Elections / policy — ONLY if the user clearly mentions politics, regulation, or elections
+
+For cafes, restaurants, car washes, ice cream, and similar SMBs: prioritize rain/weather, coffee/food inputs, energy/utilities, fuel when relevant, AND Interest Rates Rise (mortgage / floating loan). Do NOT invent election risks unless politics is mentioned. Fed markets belong only under an Interest Rates risk — never as a filler for coffee, rain, or food.
+
+Return 3–6 major risks. Prefer complete coverage of the important exposures over a short partial list.
+Avoid sports/entertainment markets unless clearly relevant.
+Only include risks that could plausibly map to public prediction markets (macro, weather, commodities, FX, rates, politics).
+
+Risk "name" format (same simple shop-owner tone for every business):
+- 3–6 words, plain English
+- Prices/costs up: "{Thing} Prices Rise" or "{Thing} Costs Rise" (e.g. "Coffee Bean Prices Rise", "Energy Costs Rise", "Fuel Prices Rise", "Food Costs Rise")
+- Weather: "Heavy Rain", "Heavy Rain & Inclement Weather", "Cold Weather", "Hot Weather"
+- Rates: "Interest Rates Rise" (preferred) or "Fed Rate Hike"
+- FX: "Euro Strengthens", "Yen Strengthens", "Dollar Strengthens", "Currency Against You"
+- Demand: "Fewer Customers"
+- Never put city/location in the name
+- Never use jargon: spike, surge, commodity, inflation, supply chain, FOMC, CPI, EFFR, volatility, appreciation
+
+"description" = one short plain sentence (under ~12 words).
+"hurtIf" = the concrete outcome that hurts them.
+"searchQuery" = keywords for short-dated Kalshi markets (horizon-aware). Rain → rain/rainfall/KXRAINNYCM (not temperature). Coffee → coffee KXCOFFEEMON. Energy → natural gas KXNATGASMON oil Brent WTI. Fuel → diesel gasoline. Food → dairy milk grocery (NOT CPI/Fed). Demand → recession unemployment (NOT Fed rate cut). Interest Rates Rise → Fed decision/hike/EFFR/floating mortgage. Never put election/Ukraine in searchQuery unless the risk is political.
+
+Return STRICT JSON:
+{
+  "businessSummary": string,
+  "risks": [
+    {
+      "name": string,
+      "description": string,
+      "hurtIf": string,
+      "searchQuery": string,
+      "severity": "high" | "medium" | "low"
+    }
+  ]
+}
+
+Business: ${input.business}
+Location: ${input.location || "unspecified"}
+Horizon: ${input.horizon || "unspecified"}
+Dollars to protect: $${input.notional}`;
+
+  try {
+    const response = await client.chat.completions.create({
+      model: getChatModel(),
+      temperature: 0.3,
+      response_format: { type: "json_object" },
+      messages: [
+        {
+          role: "system",
+          content:
+            "For any business the user describes, return JSON with all major hedgeable risks that apply. Reason from the business itself — never a fixed checklist. Use short plain risk names (e.g. Energy Costs Rise).",
+        },
+        { role: "user", content: prompt },
+      ],
+    });
+
+    const text = response.choices[0]?.message?.content || "{}";
+    const parsed = RiskExtractionSchema.safeParse(JSON.parse(text));
+    if (!parsed.success) {
+      return heuristicRisks(input);
+    }
+    // Dedupe by simplified name; keep Gemini order (severity-weighted already by model)
+    const normalized = normalizeRiskExtraction(parsed.data, input.location);
+    const seen = new Set<string>();
+    normalized.risks = normalized.risks.filter((r) => {
+      const key = r.name.toLowerCase();
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    return normalized;
+  } catch {
+    // Gemini free tier often returns 429 — keep the demo working via heuristics
+    return heuristicRisks(input);
+  }
+}

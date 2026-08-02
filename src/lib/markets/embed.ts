@@ -1,0 +1,221 @@
+import { getEmbedModel, getLlmClient } from "@/lib/ai/client";
+import { ensureMarketIndex, saveMarketIndex } from "./index";
+import { isConfusingComboMarket } from "./filters";
+import {
+  horizonFitScore,
+  isWithinHorizonSlack,
+  parseHorizonMonths,
+} from "./horizon";
+import type { IndexedMarket, MarketIndex } from "./types";
+
+async function embedTexts(texts: string[]): Promise<number[][]> {
+  const client = getLlmClient();
+  const model = getEmbedModel();
+  const vectors: number[][] = [];
+  const batchSize = 64;
+
+  for (let i = 0; i < texts.length; i += batchSize) {
+    const batch = texts.slice(i, i + batchSize);
+    const response = await client.embeddings.create({
+      model,
+      input: batch,
+    });
+    const ordered = [...response.data].sort((a, b) => a.index - b.index);
+    for (const row of ordered) {
+      vectors.push(row.embedding);
+    }
+  }
+
+  return vectors;
+}
+
+function cosine(a: number[], b: number[]): number {
+  let dot = 0;
+  let na = 0;
+  let nb = 0;
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) {
+    dot += a[i]! * b[i]!;
+    na += a[i]! * a[i]!;
+    nb += b[i]! * b[i]!;
+  }
+  if (na === 0 || nb === 0) return 0;
+  return dot / (Math.sqrt(na) * Math.sqrt(nb));
+}
+
+export async function ensureEmbeddings(index?: MarketIndex): Promise<MarketIndex> {
+  const current = index ?? (await ensureMarketIndex());
+  const embeddings = { ...(current.embeddings || {}) };
+  const missing = current.markets.filter((m) => !embeddings[m.ticker]);
+
+  if (missing.length === 0) {
+    return current;
+  }
+
+  const vectors = await embedTexts(missing.map((m) => m.embedText));
+  missing.forEach((market, i) => {
+    embeddings[market.ticker] = vectors[i]!;
+  });
+
+  const updated: MarketIndex = {
+    ...current,
+    embeddings,
+  };
+  await saveMarketIndex(updated);
+  return updated;
+}
+
+export type RetrievedMarket = IndexedMarket & { score: number; matchedRisk: string };
+
+function hasWord(hay: string, word: string): boolean {
+  if (!word) return false;
+  return new RegExp(`(?:^|[^a-z0-9])${word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:[^a-z0-9]|$)`, "i").test(hay);
+}
+
+/** Keyword fallback when embeddings are unavailable. */
+function keywordScore(query: string, market: IndexedMarket, horizonMonths?: number): number {
+  const tokens = query
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length > 2);
+  if (tokens.length === 0) return 0;
+  const hay = `${market.embedText} ${market.ticker} ${market.seriesTicker || ""}`.toLowerCase();
+  let hits = 0;
+  for (const t of tokens) {
+    // Word-boundary match so "rain" does not hit "Ukraine"
+    if (hasWord(hay, t)) hits += 1;
+  }
+  let score = hits / tokens.length;
+
+  // Location boosts for city-specific weather series
+  if (/austin|texas|tx\b/.test(query) && /austin|highaus|texas/.test(hay)) {
+    score += 0.45;
+  }
+  if (/nyc|new york|manhattan/.test(query) && /nyc|new york|kxhighny|kxlowtnyc|kxrainnyc/.test(hay)) {
+    score += 0.35;
+  }
+  if (/los angeles|california|socal|\bla\b/.test(query) && /los angeles|california|lax|la\b|socal/.test(hay)) {
+    score += 0.45;
+  }
+  if (/heat|temperature|temp|outdoor|storm|hurricane/.test(query) && /temp|heat|hurricane|storm|weather|climate/.test(hay)) {
+    score += 0.15;
+  }
+  if (/cold|below|low temp|50|70/.test(query) && /low|cold|below|minimum|<\s*\d+|temp/.test(hay)) {
+    score += 0.25;
+  }
+  if (/\brain\b|precip|rainfall|inches/.test(query) && (/\brain\b|precip|rainfall|inches|kxrain/.test(hay))) {
+    score += 0.5;
+  }
+  // Don't treat rain risk as a temperature match
+  if (
+    /\brain\b|precip|rainfall/.test(query) &&
+    /temp|temperature|highny|lowtnyc|hightatl/.test(hay) &&
+    !(/\brain\b|precip|kxrain/.test(hay))
+  ) {
+    score -= 0.4;
+  }
+  // Hard-reject election / geopolitics fillers unless the risk is political
+  const wantsPolitics = /election|vote|politic|regulation|tariff|nominee|president/.test(query);
+  if (!wantsPolitics && /election|president|ukraine|vote|nominee|congress|senate/.test(hay)) {
+    score -= 0.85;
+  }
+  // Fed / rate markets only when the risk is about rates/loans — not food CPI leakage
+  const wantsRates =
+    /hike|rate hike|interest|fomc|fed decision|floating|loan|mortgage|effr|fed funds|kxfed/.test(
+      query,
+    );
+  if (
+    !wantsRates &&
+    /kxfed|feddecision|fed hike|fed holds|federal funds|effr|fomc|rate hike|rate cut/.test(hay)
+  ) {
+    score -= 0.55;
+  }
+  if (/recession|unemployment|gdp/.test(query) && /recession|unemployment|gdp/.test(hay)) {
+    score += 0.15;
+  }
+  if (wantsRates && /hike|feddecision|fed decision|effr|fed funds|kxfed/.test(hay)) {
+    score += 0.35;
+  }
+  if (
+    /fx|forex|currency|eurusd|usdjpy|gbpusd|audusd|exchange|euro|yen|peso|pound/.test(query) &&
+    /eur|usd|jpy|gbp|aud|fx|peso|yen|euro|pound|exchange|kxeur|kxusd|kxgbp/.test(hay)
+  ) {
+    score += 0.45;
+  }
+  if (/coffee|kxcoffee/.test(query) && /coffee|kxcoffee/.test(hay)) {
+    score += 0.55;
+  }
+  if (
+    /oil|brent|wti|crude|gold|silver|copper|corn|diesel|gasoline|nat ?gas|energy|electric|utility|power|commodity/.test(
+      query,
+    ) &&
+    /oil|brent|wti|crude|gold|silver|copper|corn|diesel|gas|natgas|kxnatgas|energy|commodity|kxbrent|kxwti|kxgold|kxcopper|aaagas|diesel/.test(
+      hay,
+    )
+  ) {
+    score += 0.45;
+  }
+  // Food / dairy — prefer grocery/food, not Fed CPI prints
+  if (/food|dairy|milk|grocery/.test(query) && /food|dairy|milk|grocery|coffee|corn/.test(hay)) {
+    score += 0.25;
+  }
+  if (/food|dairy|milk|grocery/.test(query) && /kxfed|feddecision|federal funds|election/.test(hay)) {
+    score -= 0.5;
+  }
+
+  score += horizonFitScore(market.closeTime, horizonMonths);
+
+  return score;
+}
+
+function scoreMarket(
+  query: string,
+  market: IndexedMarket,
+  matchedRisk: string,
+  horizonMonths: number | undefined,
+  queryVec?: number[],
+  emb?: number[],
+): RetrievedMarket {
+  const base =
+    emb && queryVec ? cosine(queryVec, emb) : keywordScore(query, market, horizonMonths);
+  return {
+    ...market,
+    score: base + (emb && queryVec ? horizonFitScore(market.closeTime, horizonMonths) : 0),
+    matchedRisk,
+  };
+}
+
+export async function retrieveMarketsForRisks(
+  risks: { name: string; query: string }[],
+  options?: { topKPerRisk?: number; maxTotal?: number; horizon?: string },
+): Promise<RetrievedMarket[]> {
+  const topK = options?.topKPerRisk ?? 12;
+  const maxTotal = options?.maxTotal ?? 40;
+  const horizonMonths = parseHorizonMonths(options?.horizon);
+
+  // Keyword retrieval only during hedge requests — per-risk embedding
+  // calls add multi-second latency on Gemini free tier.
+  const index = await ensureMarketIndex();
+  const markets = index.markets.filter((m) => !isConfusingComboMarket(m));
+
+  const byTicker = new Map<string, RetrievedMarket>();
+
+  for (const risk of risks) {
+    const scored = markets
+      .map((market) => scoreMarket(risk.query, market, risk.name, horizonMonths))
+      .sort((a, b) => b.score - a.score);
+
+    // If we have enough near-horizon matches, drop far-dated noise for this risk
+    const near = scored.filter((m) => isWithinHorizonSlack(m.closeTime, horizonMonths));
+    const shortlist = (near.length >= Math.min(4, topK) ? near : scored).slice(0, topK);
+
+    for (const item of shortlist) {
+      const existing = byTicker.get(item.ticker);
+      if (!existing || item.score > existing.score) {
+        byTicker.set(item.ticker, item);
+      }
+    }
+  }
+
+  return [...byTicker.values()].sort((a, b) => b.score - a.score).slice(0, maxTotal);
+}

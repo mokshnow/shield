@@ -1,0 +1,255 @@
+"use client";
+
+import { useState, type FormEvent } from "react";
+import { HedgeResults } from "@/components/HedgeResults";
+import { ShieldLogo } from "@/components/ShieldLogo";
+import type { RiskExtraction } from "@/lib/ai/risks";
+import type { HedgeResponse } from "@/lib/hedge/pipeline";
+
+const SUGGESTIONS = ["Car Wash", "Trucking", "Ice Cream", "Coffee Shop"];
+
+type Step = "pick" | "risks" | "hedges";
+
+function moneyLabel(raw: string): string {
+  const n = Number(raw.replace(/[,$]/g, ""));
+  return Number.isFinite(n) ? n.toLocaleString() : raw;
+}
+
+/** Turn a short line-of-business into a prompt Gemini can analyze. */
+function toBusinessPrompt(line: string): string {
+  const t = line.trim();
+  if (t.length >= 40) return t;
+  return `${t} business. Identify the main hedgeable risks this line of business typically faces.`;
+}
+
+function horizonLabel(months: string): string | undefined {
+  const n = Number(months);
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  return `${n} month${n === 1 ? "" : "s"}`;
+}
+
+export function ShieldApp() {
+  const [businessLine, setBusinessLine] = useState("");
+  const [notional, setNotional] = useState("5000");
+  const [location, setLocation] = useState("");
+  const [horizon, setHorizon] = useState("2");
+  const [step, setStep] = useState<Step>("pick");
+  const [loadingRisks, setLoadingRisks] = useState(false);
+  const [loadingHedges, setLoadingHedges] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [risks, setRisks] = useState<RiskExtraction | null>(null);
+  const [result, setResult] = useState<HedgeResponse | null>(null);
+
+  function startOver() {
+    setStep("pick");
+    setRisks(null);
+    setResult(null);
+    setError(null);
+  }
+
+  function requestBody(includeRisks = false) {
+    const amount = Number(notional.replace(/[,$]/g, ""));
+    return {
+      business: toBusinessPrompt(businessLine),
+      notional: amount,
+      location: location.trim() || undefined,
+      horizon: horizonLabel(horizon),
+      ...(includeRisks && risks ? { risks } : {}),
+    };
+  }
+
+  async function handleSeeRisks(e: FormEvent) {
+    e.preventDefault();
+    setLoadingRisks(true);
+    setError(null);
+    setRisks(null);
+    setResult(null);
+
+    try {
+      const response = await fetch("/api/risks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(requestBody()),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || "Failed to analyze risks");
+      }
+      setRisks(data as RiskExtraction);
+      setStep("risks");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Something went wrong");
+    } finally {
+      setLoadingRisks(false);
+    }
+  }
+
+  async function handleShowHedges() {
+    if (!risks) return;
+    setLoadingHedges(true);
+    setError(null);
+
+    try {
+      const response = await fetch("/api/hedge", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(requestBody(true)),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || "Failed to find hedges");
+      }
+      setResult(data as HedgeResponse);
+      setStep("hedges");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Something went wrong");
+    } finally {
+      setLoadingHedges(false);
+    }
+  }
+
+  return (
+    <>
+      <section className={`hero-split${step !== "pick" ? " hero-split-compact" : ""}`}>
+        <div className="hero-brand">
+          <ShieldLogo size="lg" className="hero-logo" />
+          <h1>
+            <span className="headline-line">Protect Your Business</span>
+            <span className="headline-line">From Any Risk.</span>
+          </h1>
+        </div>
+
+        <div className="panel hero-form">
+          {step === "pick" && (
+            <form className="hedge-form" onSubmit={handleSeeRisks}>
+              <label className="field">
+                <span>Line of business</span>
+                <input
+                  required
+                  minLength={2}
+                  list="business-lines"
+                  value={businessLine}
+                  onChange={(e) => setBusinessLine(e.target.value)}
+                  placeholder="e.g. Car Wash, Trucking, Ice Cream"
+                  autoComplete="organization-title"
+                  disabled={loadingRisks}
+                />
+                <datalist id="business-lines">
+                  {SUGGESTIONS.map((label) => (
+                    <option key={label} value={label} />
+                  ))}
+                </datalist>
+              </label>
+
+              <label className="field">
+                <span>Dollars to protect</span>
+                <input
+                  required
+                  inputMode="decimal"
+                  value={notional}
+                  onChange={(e) => setNotional(e.target.value)}
+                  placeholder="$5000"
+                  disabled={loadingRisks}
+                />
+              </label>
+
+              <div className="field-row">
+                <label className="field">
+                  <span>Location</span>
+                  <input
+                    value={location}
+                    onChange={(e) => setLocation(e.target.value)}
+                    placeholder="e.g. NYC"
+                    disabled={loadingRisks}
+                  />
+                </label>
+                <label className="field">
+                  <span>Horizon (Months)</span>
+                  <select
+                    value={horizon}
+                    onChange={(e) => setHorizon(e.target.value)}
+                    required
+                    disabled={loadingRisks}
+                  >
+                    {Array.from({ length: 12 }, (_, i) => i + 1).map((m) => (
+                      <option key={m} value={m}>
+                        {m} {m === 1 ? "month" : "months"}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              <button type="submit" className="cta" disabled={loadingRisks}>
+                {loadingRisks ? "Finding risks…" : "Show Risks"}
+              </button>
+              {error && (
+                <p className="form-error" role="alert">
+                  {error}
+                </p>
+              )}
+            </form>
+          )}
+
+          {step === "risks" && risks && (
+            <div className="demo-step">
+              <p className="eyebrow">Step 2 · Risks</p>
+              <h2 className="demo-step-title">What Risks Are You Exposed To?</h2>
+              <ul className="risk-list demo-risks">
+                {risks.risks.map((r) => (
+                  <li key={r.name}>
+                    <div className="risk-title">
+                      <strong>{r.name}</strong>
+                      <span className={`sev sev-${r.severity}`}>{r.severity}</span>
+                    </div>
+                    <p>{r.description || r.hurtIf}</p>
+                  </li>
+                ))}
+              </ul>
+              <div className="demo-actions">
+                <button type="button" className="ghost" onClick={startOver} disabled={loadingHedges}>
+                  Back
+                </button>
+                <button
+                  type="button"
+                  className="cta"
+                  onClick={handleShowHedges}
+                  disabled={loadingHedges}
+                >
+                  {loadingHedges ? "Matching Markets…" : "Show Hedges"}
+                </button>
+              </div>
+              {error && (
+                <p className="form-error" role="alert">
+                  {error}
+                </p>
+              )}
+            </div>
+          )}
+
+          {step === "hedges" && result && (
+            <div className="demo-step">
+              <p className="eyebrow">Step 3 · Protection</p>
+              <h2 className="demo-step-title">Contracts that pay when those risks hit</h2>
+              <p className="overview">Sized to about ${moneyLabel(notional)}.</p>
+              <div className="demo-actions">
+                <button type="button" className="ghost" onClick={() => setStep("risks")}>
+                  Back to Risks
+                </button>
+                <button type="button" className="ghost" onClick={startOver}>
+                  Start Over
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </section>
+
+      {step === "hedges" && result && (
+        <div id="results" className="demo-hedges">
+          <HedgeResults result={result} />
+        </div>
+      )}
+    </>
+  );
+}
