@@ -1,6 +1,7 @@
 import { extractRisks } from "@/lib/ai/risks";
 import type { RiskExtraction } from "@/lib/ai/risks";
 import { pickHedgeSide, rankHedges } from "@/lib/ai/rank";
+import { generateWhyHedges, type WhyHedgeInput } from "@/lib/ai/whyHedge";
 import { fetchLiveQuotes, kalshiMarketUrl } from "@/lib/kalshi/client";
 import { shortenDisplayTitle } from "@/lib/kalshi/titles";
 import { formatEffrContext, getCurrentEffr } from "@/lib/macro/effr";
@@ -17,7 +18,6 @@ import type { IndexedMarket } from "@/lib/markets/types";
 import {
   buildHedgeSummary,
   buildPaysWhenLine,
-  buildWhyHedge,
   describeHorizonFit,
   marketMatchesRisk,
   midStrikeScore,
@@ -188,6 +188,7 @@ export async function runHedgePipeline(
   type SizedPick = HedgeRecommendation & { _sev: number; _mid: number };
 
   const sizedPicks: SizedPick[] = [];
+  const whyHedgeInputs: WhyHedgeInput[] = [];
 
   for (const hedge of picks) {
     const market = byTicker.get(hedge.ticker);
@@ -256,14 +257,14 @@ export async function runHedgePipeline(
       matchedRisk,
     });
     const hedgeSummary = buildHedgeSummary({ matchedRisk, paysWhen });
-    const whyHedge = buildWhyHedge({
+    whyHedgeInputs.push({
+      ticker: market.ticker,
       business: input.business,
       matchedRisk,
       title,
       side: hedge.side,
       paysWhen,
       yesSubTitle: market.yesSubTitle,
-      ticker: market.ticker,
     });
     const horizonFit = describeHorizonFit(closeTime, input.horizon);
     const locationNote = weatherProxyNote({
@@ -287,7 +288,7 @@ export async function runHedgePipeline(
       matchedRisk,
       paysWhen,
       hedgeSummary,
-      whyHedge,
+      whyHedge: "",
       marketContext: isFedFundsLevelMarket(market) ? effrContext : undefined,
       locationNote,
       horizonFit,
@@ -306,6 +307,11 @@ export async function runHedgePipeline(
       _sev: severityRankForMatchedRisk(matchedRisk, risks.risks),
       _mid: midStrikeScore(sized.askPrice),
     });
+  }
+
+  const whyHedgeByTicker = await generateWhyHedges(whyHedgeInputs);
+  for (const pick of sizedPicks) {
+    pick.whyHedge = whyHedgeByTicker.get(pick.ticker) || pick.whyHedge;
   }
 
   // High-severity first, then mid-priced strikes, then relevance
