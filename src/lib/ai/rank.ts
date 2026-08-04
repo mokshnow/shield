@@ -1,6 +1,6 @@
 import { getChatModel, getOpenAI, hasLlmKey } from "./client";
 import { cleanKalshiText, shortenDisplayTitle } from "@/lib/kalshi/titles";
-import { isConfusingComboMarket } from "@/lib/markets/filters";
+import { shouldSkipMarket } from "@/lib/markets/filters";
 import {
   daysUntilClose,
   horizonFitScore,
@@ -46,6 +46,10 @@ export function pickHedgeSide(
     );
   const hurtByCut = /rate cut|lower rates hurt|saver|deposit|bank net interest/i.test(riskBlob);
   const hurtByRain = /\brain\b|precip|car wash/i.test(riskBlob);
+  const hurtByDemand =
+    /fewer customers|recession|unemployment|demand slow|consumer spend|retail sales|cyclical|discretionary/i.test(
+      riskBlob,
+    );
   const hurtByFxStrongUsd =
     /strong(er)? dollar|usd (rise|up|strengthen)|foreign currency weak|yen fall|euro fall|import cost/i.test(
       riskBlob,
@@ -67,6 +71,12 @@ export function pickHedgeSide(
   const isCut = /\bcut\b|rate cut/i.test(hay) && !isHold;
   const isFundsAbove = /fed funds above|above \d/i.test(hay) && /fed|funds|kxfed/i.test(hay);
   const isRainAbove = /\brain\b/i.test(hay) && /above/i.test(hay);
+  const isRecession = /recession|nber/i.test(hay);
+  const isUnempAbove =
+    /unemployment|u-?3|jobless/i.test(hay) && /above|over|spike|max|high|rise/i.test(hay);
+  const isGdpGrowthAbove = /\bgdp\b/i.test(hay) && /above|over|increase|more than/i.test(hay);
+  const isRetailWeak =
+    /retail/i.test(hay) && /below|decline|fall|negative|contract|decrease/i.test(hay);
   const isFx = /eur\/?usd|usd\/?jpy|gbp\/?usd|aud\/?usd|fx|peso|yen|euro|pound|exchange/i.test(hay);
   const isFxAbove = isFx && /above|over/i.test(hay);
   const isCommodity =
@@ -78,6 +88,9 @@ export function pickHedgeSide(
   if (hurtByCut && isCut) return "yes";
   if (hurtByCut && (isHike || isHold)) return "no";
   if (hurtByRain && isRainAbove) return "yes";
+  // Consumer slowdown: pay on recession / higher unemployment / weak retail; NO on strong GDP
+  if (hurtByDemand && (isRecession || isUnempAbove || isRetailWeak)) return "yes";
+  if (hurtByDemand && isGdpGrowthAbove) return "no";
   // EURUSD "above X" YES ≈ stronger euro / weaker USD
   if (hurtByFxWeakUsd && isFxAbove) return "yes";
   if (hurtByFxStrongUsd && isFxAbove) return "no";
@@ -106,11 +119,15 @@ function heuristicRank(
     .toLowerCase();
   const wantHikeHedge =
     /hike|rates? go up|floating|interest rates? rise|mortgage|loan|fed rate/i.test(riskText);
+  const wantDemandHedge =
+    /fewer customers|recession|unemployment|consumer|retail sales|cyclical|discretionary|car wash|cafe|café|restaurant|salon|gym|retail|shop/i.test(
+      riskText,
+    );
 
   const horizonMonths = parseHorizonMonths(context?.horizon);
   const scored = [...candidates]
     .filter((c) => c.title.length < 160) // drop multi-condition mega markets
-    .filter((c) => !isConfusingComboMarket(c))
+    .filter((c) => !shouldSkipMarket(c))
     .map((c) => {
     let boost = c.score;
     const hay = `${c.title} ${c.ticker} ${c.category} ${c.seriesTicker || ""} ${c.yesSubTitle || ""}`.toLowerCase();
@@ -170,11 +187,26 @@ function heuristicRank(
     if (/\brain\b|precip|inclement|car wash|coffee|cafe|café|restaurant/.test(riskText) && /\brain\b|precip|inches|kxrain/.test(hay)) {
       boost += 0.45;
     }
-    // Prefer direct hike markets; demote "holds rates" when the user is hurt by hikes
+    // Consumer / cyclical SMBs — prefer recession & unemployment over Fed fillers
+    if (wantDemandHedge) {
+      if (/recession|nber|kxrecss|unemployment|u-?3|kxu3|jobless/i.test(hay)) boost += 0.65;
+      if (/\bgdp\b|kxgdp/i.test(hay) && !/kxfed|feddecision|federal funds/i.test(hay)) boost += 0.4;
+      if (/retail sales|kxretail/i.test(hay)) boost += 0.45;
+      if (/kxfed|feddecision|fed hike|federal funds|effr|fomc/i.test(hay) && !wantHikeHedge) {
+        boost -= 0.5;
+      }
+    }
+    // Prefer Fed funds level / exact 25bps; demote holds and rare mega-hikes
     if (wantHikeHedge) {
-      if (/\bhike\b/.test(hay) && !/0\s*bps|holds?|maintain/i.test(hay)) boost += 0.45;
+      if (/fed funds above|federal funds.*above|effr/i.test(hay)) boost += 0.55;
+      if (/\bhike\b/.test(hay) && /25\s*bps/i.test(hay) && !/>\s*25/.test(hay)) boost += 0.4;
+      if (/\bhike\b/.test(hay) && !/0\s*bps|holds?|maintain|>\s*25/i.test(hay)) boost += 0.25;
       if (/holds? rates|maintain|0\s*bps|fed holds/i.test(hay)) boost -= 0.55;
       if (/\bcut\b/.test(hay) && !/\bhike\b/.test(hay)) boost -= 0.35;
+    }
+    // Near-settled quotes leave almost no hedge payoff
+    if (c.yesAsk >= 0.88 || c.yesAsk <= 0.12 || c.noAsk >= 0.88 || c.noAsk <= 0.12) {
+      boost -= 1.2;
     }
     if (/-T\d+|be >|above|over|recession/.test(c.ticker + c.title)) boost += 0.1;
     if (/-B\d/.test(c.ticker)) boost -= 0.08;
@@ -296,12 +328,16 @@ Rules:
 - Keep rationale to one short sentence: buy SIDE because it pays when [risk] hits.
 - CRITICAL side selection: buy the side that pays when the business is HURT.
   * If hurt by rate hikes / higher floating interest: buy YES on hike / "fed funds above X%"; buy NO on "Fed holds rates" / cuts / 0bps.
+  * If hurt by fewer customers / recession / unemployment: buy YES on recession or unemployment-above; buy NO on strong GDP growth "above X%".
   * If hurt by rain: buy YES on rain above X inches.
   * If hurt by FX (stronger USD / weaker foreign currency): buy NO on EURUSD/GBPUSD "above"; for USDJPY "above" buy YES (more yen per dollar = stronger USD).
   * If hurt by rising commodity prices: buy YES on oil/gold/gas "above X".
   * Never buy YES on "Fed holds rates" when the user is hurt by rates going up.
-- Prefer direct hike markets over "holds rates" markets for floating-rate risk.
+- For car wash / retail / cafe / restaurant / salon / gym (cyclical consumer SMBs): STRONGLY prefer recession, unemployment (KXU3), and GDP markets for "Fewer Customers" — ahead of Fed rate markets.
+- Prefer "Fed funds above X%" (or exact hike 25bps) over "holds rates" for floating-rate risk.
+- Never recommend "hike >25bps" / mega-hike buckets — the Fed almost always moves in 25bps steps.
 - Never recommend multi-condition combo markets (e.g. hike AND dissents).
+- Never pick markets where yesAsk or noAsk is ≥0.88 or ≤0.12 — near-certain prices leave almost no hedge payoff.
 - STRONGLY prefer short-dated contracts: daysUntilClose should be within the user's horizon when possible (at most ~2× the horizon).
 - Do NOT pick multi-year markets (e.g. close in 2028–2035) when any candidate closes within ~${horizonDays ? Math.round(horizonDays * 2) : 180} days for the same risk.
 - Prefer liquid markets (higher volume / open interest) among similarly timed contracts.
@@ -344,7 +380,7 @@ Return STRICT JSON:
         {
           role: "system",
           content:
-            "You rank Kalshi markets for business hedging. Prefer rain/coffee/fuel/energy for SMBs. Side must pay when the business is hurt. Never pick Fed or election fillers unless the risk is rates or politics. Prefer short-dated contracts. JSON only.",
+            "You rank Kalshi markets for business hedging. Prefer rain/coffee/fuel/energy for SMBs. Side must pay when the business is hurt. Never pick Fed or election fillers unless the risk is rates or politics. Never pick hike >25bps or ~99¢ markets. Prefer short-dated contracts. JSON only.",
         },
         { role: "user", content: prompt },
       ],
@@ -359,6 +395,10 @@ Return STRICT JSON:
     const allowed = new Set(input.candidates.map((c) => c.ticker));
     const hedges = parsed.data.hedges
       .filter((h) => allowed.has(h.ticker))
+      .filter((h) => {
+        const market = byTicker.get(h.ticker);
+        return market ? !shouldSkipMarket(market) : false;
+      })
       .map((h) => {
         const market = byTicker.get(h.ticker);
         if (!market) return h;

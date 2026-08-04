@@ -83,9 +83,14 @@ const PRIORITY_SERIES: { ticker: string; category: string; title: string }[] = [
   { ticker: "RATECUT", category: "Economics", title: "Fed rate cut" },
   { ticker: "FEDRATEMIN", category: "Economics", title: "How low will the Fed rate go" },
   { ticker: "KXRECSSNBER", category: "Economics", title: "NBER recession" },
+  { ticker: "KXNBERRECESSQ", category: "Economics", title: "Next recession start quarter" },
+  { ticker: "KXIMFRECESS", category: "Economics", title: "IMF global recession" },
   { ticker: "KXCPICOREA", category: "Economics", title: "Core CPI annually" },
+  { ticker: "KXGDP", category: "Economics", title: "US real GDP growth" },
   { ticker: "KXGDPUSMIN", category: "Economics", title: "Negative US GDP growth" },
+  { ticker: "KXU3", category: "Economics", title: "US unemployment rate" },
   { ticker: "KXU3MAX", category: "Economics", title: "Unemployment max" },
+  { ticker: "KXRETAIL", category: "Economics", title: "US retail sales growth" },
   // FX / foreign currency
   { ticker: "KXEURUSD", category: "Financials", title: "EUR/USD" },
   { ticker: "KXUSDJPY", category: "Financials", title: "USD/JPY" },
@@ -102,7 +107,7 @@ const PRIORITY_SERIES: { ticker: string; category: string; title: string }[] = [
 const STALE_MS = 60 * 60 * 1000; // 1 hour
 
 const SERIES_USEFUL_RE =
-  /temp|heat|hurricane|storm|rain|precip|recession|unemployment|cpi|inflation|fed rate|fed hike|fed decision|fomc|effr|rate cut|rate hike|federal funds|gdp|oil|gas|brent|wti|crude|gold|silver|copper|coffee|corn|natural gas|diesel|gasoline|eur\/?usd|usd\/?jpy|gbp\/?usd|aud\/?usd|fx|forex|exchange rate|currency|peso|yen|euro/;
+  /temp|heat|hurricane|storm|rain|precip|recession|unemployment|jobless|layoff|retail sales|consumer|cpi|inflation|fed rate|fed hike|fed decision|fomc|effr|rate cut|rate hike|federal funds|gdp|oil|gas|brent|wti|crude|gold|silver|copper|coffee|corn|natural gas|diesel|gasoline|eur\/?usd|usd\/?jpy|gbp\/?usd|aud\/?usd|fx|forex|exchange rate|currency|peso|yen|euro/;
 
 let memoryIndex: MarketIndex | null = null;
 

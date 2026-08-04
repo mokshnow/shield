@@ -1,6 +1,6 @@
 import { getEmbedModel, getLlmClient } from "@/lib/ai/client";
 import { ensureMarketIndex, saveMarketIndex } from "./index";
-import { isConfusingComboMarket } from "./filters";
+import { shouldSkipMarket } from "./filters";
 import {
   horizonFitScore,
   isWithinHorizonSlack,
@@ -130,8 +130,19 @@ function keywordScore(query: string, market: IndexedMarket, horizonMonths?: numb
   ) {
     score -= 0.55;
   }
-  if (/recession|unemployment|gdp/.test(query) && /recession|unemployment|gdp/.test(hay)) {
-    score += 0.15;
+  if (
+    /recession|unemployment|gdp|consumer|retail sales|fewer customers|demand/.test(query) &&
+    /recession|unemployment|u-?3|gdp|retail|consumer|nber|kxu3|kxgdp|kxrecss|kxretail/.test(hay)
+  ) {
+    score += 0.55;
+  }
+  // Demand risk should not pull Fed / CPI fillers
+  if (
+    /recession|unemployment|gdp|consumer|retail|fewer customers|demand/.test(query) &&
+    !/hike|interest|fed decision|floating|loan|mortgage/.test(query) &&
+    /kxfed|feddecision|fed hike|federal funds|effr|cpi|inflation/.test(hay)
+  ) {
+    score -= 0.45;
   }
   if (wantsRates && /hike|feddecision|fed decision|effr|fed funds|kxfed/.test(hay)) {
     score += 0.35;
@@ -196,7 +207,7 @@ export async function retrieveMarketsForRisks(
   // Keyword retrieval only during hedge requests — per-risk embedding
   // calls add multi-second latency on Gemini free tier.
   const index = await ensureMarketIndex();
-  const markets = index.markets.filter((m) => !isConfusingComboMarket(m));
+  const markets = index.markets.filter((m) => !shouldSkipMarket(m));
 
   const byTicker = new Map<string, RetrievedMarket>();
 

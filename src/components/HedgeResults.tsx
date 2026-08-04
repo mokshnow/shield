@@ -66,6 +66,9 @@ export function HedgeResults({ result }: Props) {
                   </span>
                 </div>
                 <h3>{shortenDisplayTitle(rec.title)}</h3>
+                {rec.marketContext ? (
+                  <p className="market-context">{rec.marketContext}</p>
+                ) : null}
 
                 <dl className="metrics">
                   <div>

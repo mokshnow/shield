@@ -64,6 +64,23 @@ export function shortenDisplayTitle(title: string, yesSubTitle?: string): string
     return mon ? `Fed funds ${dir} ${pct} (${mon})` : `Fed funds ${dir} ${pct}`;
   }
 
+  // Recession year
+  m = t.match(/(?:will there be a )?recession in (20\d{2})\??/i);
+  if (m) {
+    return `Recession in ${m[1]}`;
+  }
+
+  // Unemployment above X%
+  m = t.match(
+    /(?:will the )?unemployment rate(?:\s*\(u-?3\))?\s+be (above|below)\s*([\d.]+%?)(?:\s+in\s+([A-Za-z]{3,9}))?/i,
+  );
+  if (m) {
+    const dir = m[1]!.toLowerCase();
+    const pct = m[2]!.includes("%") ? m[2]! : `${m[2]}%`;
+    const mon = m[3] ? shortMonth(m[3]) : "";
+    return mon ? `Unemployment ${dir} ${pct} (${mon})` : `Unemployment ${dir} ${pct}`;
+  }
+
   // Maintain / 0bps first (before generic hike/cut matcher)
   m = t.match(
     /(?:will the )?federal reserve (?:hike|cut)s?\s+rates?\s+by\s+0\s*bps\s+at their\s+([A-Za-z]+)\s+(\d{4})\s+meeting/i,

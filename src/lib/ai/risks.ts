@@ -169,8 +169,54 @@ function simplifyRiskDescription(description: string): string {
   return d;
 }
 
-function normalizeRiskExtraction(data: RiskExtraction, location?: string): RiskExtraction {
+/** Retail / discretionary SMBs hurt when consumers pull back. */
+export function isConsumerCyclicalBusiness(business: string, location?: string): boolean {
+  const text = `${business} ${location || ""}`.toLowerCase();
+  return /car wash|auto detail|detailing|laundry|dry clean|salon|barbershop|spa|nail|gym|fitness|yoga|coffee|cafe|café|restaurant|food service|ice cream|gelato|bakery|brewery|bar|pub|retail|shop|store|boutique|hotel|motel|tourism|hospitality|venue|wedding|cinema|theater|entertainment|bowling|arcade|pet groom|dog wash|landscap|lawn care|florist|gift shop/.test(
+    text,
+  );
+}
+
+const DEMAND_SEARCH_QUERY =
+  "recession KXRECSSNBER KXNBERRECESSQ unemployment KXU3 KXU3MAX GDP KXGDP consumer demand retail sales KXRETAIL fewer customers";
+
+function hasDemandRisk(risks: RiskFactor[]): boolean {
+  return risks.some((r) =>
+    /fewer customers|unemployment|recession|demand|consumer|retail sales|cyclical/i.test(
+      `${r.name} ${r.hurtIf} ${r.searchQuery} ${r.description}`,
+    ),
+  );
+}
+
+function ensureConsumerDemandRisk(
+  data: RiskExtraction,
+  business: string,
+  location?: string,
+): RiskExtraction {
+  if (!isConsumerCyclicalBusiness(business, location) || hasDemandRisk(data.risks)) {
+    return data;
+  }
   return {
+    ...data,
+    risks: [
+      {
+        name: "Fewer Customers",
+        description: "Hard times mean people skip discretionary visits.",
+        hurtIf: "recession, rising unemployment, or weak consumer spending",
+        searchQuery: DEMAND_SEARCH_QUERY,
+        severity: "high" as const,
+      },
+      ...data.risks,
+    ].slice(0, 6),
+  };
+}
+
+function normalizeRiskExtraction(
+  data: RiskExtraction,
+  location?: string,
+  business?: string,
+): RiskExtraction {
+  const normalized: RiskExtraction = {
     ...data,
     risks: data.risks.map((r) => ({
       ...r,
@@ -178,6 +224,11 @@ function normalizeRiskExtraction(data: RiskExtraction, location?: string): RiskE
       description: simplifyRiskDescription(r.description),
     })),
   };
+  return ensureConsumerDemandRisk(
+    normalized,
+    business || data.businessSummary || "",
+    location,
+  );
 }
 
 function heuristicRisks(input: {
@@ -188,13 +239,13 @@ function heuristicRisks(input: {
   const risks: RiskExtraction["risks"] = [];
 
   if (
-    /weather|heat|cold|rain|storm|hurricane|outdoor|venue|farm|agricultur|construction|hotel|tourism|wedding|ice cream|scoop|parlor|food service|restaurant|coffee|cafe|café/.test(
+    /weather|heat|cold|rain|storm|hurricane|outdoor|venue|farm|agricultur|construction|hotel|tourism|wedding|ice cream|scoop|parlor|food service|restaurant|coffee|cafe|café|car wash|laundry|salon|gym|retail/.test(
       text,
     )
   ) {
     const loc = input.location || "";
     const coldSensitive = /ice cream|gelato|soft serve|outdoor|patio|beach|pool/.test(text);
-    const rainSensitive = /rain|car wash|precip|coffee|cafe|café|restaurant/.test(text);
+    const rainSensitive = /rain|car wash|precip|coffee|cafe|café|restaurant|laundry/.test(text);
     if (coldSensitive) {
       risks.push({
         name: "Cold Weather",
@@ -254,21 +305,14 @@ function heuristicRisks(input: {
     });
   }
 
-  if (
-    risks.length === 0 ||
-    /import|export|tariff|shipping|manufactur|retail|restaurant|hotel|recession|demand|cyclical|venue|wedding|hospitality|tourism|ice cream|food/.test(
-      text,
-    )
-  ) {
-    if (!/coffee|cafe|café/.test(text)) {
-      risks.push({
-        name: "Fewer Customers",
-        description: "Fewer customers means lower revenue.",
-        hurtIf: "recession or rising unemployment",
-        searchQuery: "recession unemployment GDP consumer demand",
-        severity: "high",
-      });
-    }
+  if (risks.length === 0 || isConsumerCyclicalBusiness(input.business, input.location)) {
+    risks.push({
+      name: "Fewer Customers",
+      description: "Hard times mean people skip discretionary visits.",
+      hurtIf: "recession, rising unemployment, or weak consumer spending",
+      searchQuery: DEMAND_SEARCH_QUERY,
+      severity: "high",
+    });
   }
 
   // Most brick-and-mortar SMBs carry a mortgage or floating-rate loan
@@ -367,9 +411,9 @@ function heuristicRisks(input: {
   if (risks.length === 0) {
     risks.push({
       name: "Fewer Customers",
-      description: "Fewer customers means lower revenue.",
-      hurtIf: "recession or rising unemployment",
-      searchQuery: "recession unemployment GDP consumer demand",
+      description: "Hard times mean people skip discretionary visits.",
+      hurtIf: "recession, rising unemployment, or weak consumer spending",
+      searchQuery: DEMAND_SEARCH_QUERY,
       severity: "high",
     });
   }
@@ -380,6 +424,7 @@ function heuristicRisks(input: {
       risks: risks.slice(0, 5),
     },
     input.location,
+    input.business,
   );
 }
 
@@ -408,7 +453,10 @@ Scan every category below and INCLUDE each one that clearly applies (skip ones t
 7. Labor costs (if staffing is a big cost)
 8. Elections / policy — ONLY if the user clearly mentions politics, regulation, or elections
 
-For cafes, restaurants, car washes, ice cream, and similar SMBs: prioritize rain/weather, coffee/food inputs, energy/utilities, fuel when relevant, AND Interest Rates Rise (mortgage / floating loan). Do NOT invent election risks unless politics is mentioned. Fed markets belong only under an Interest Rates risk — never as a filler for coffee, rain, or food.
+For cafes, restaurants, car washes, ice cream, retail shops, salons, gyms, and similar consumer SMBs:
+- ALWAYS include "Fewer Customers" — these are cyclical / discretionary; a weak economy, rising unemployment, or soft retail spending cuts visits.
+- Also prioritize rain/weather (when outdoor or wash/walk-in), key inputs, energy/utilities, and Interest Rates Rise (mortgage / floating loan) when relevant.
+- Do NOT invent election risks unless politics is mentioned. Fed markets belong only under an Interest Rates risk — never as a filler for coffee, rain, food, or demand.
 
 Return 3–6 major risks. Prefer complete coverage of the important exposures over a short partial list.
 Avoid sports/entertainment markets unless clearly relevant.
@@ -420,13 +468,13 @@ Risk "name" format (same simple shop-owner tone for every business):
 - Weather: "Heavy Rain", "Heavy Rain & Inclement Weather", "Cold Weather", "Hot Weather"
 - Rates: "Interest Rates Rise" (preferred) or "Fed Rate Hike"
 - FX: "Euro Strengthens", "Yen Strengthens", "Dollar Strengthens", "Currency Against You"
-- Demand: "Fewer Customers"
+- Demand: "Fewer Customers" (required for car washes, retail, cafes, restaurants, salons, gyms, and other discretionary consumer businesses)
 - Never put city/location in the name
 - Never use jargon: spike, surge, commodity, inflation, supply chain, FOMC, CPI, EFFR, volatility, appreciation
 
 "description" = one short plain sentence (under ~12 words).
 "hurtIf" = the concrete outcome that hurts them.
-"searchQuery" = keywords for short-dated Kalshi markets (horizon-aware). Rain → rain/rainfall/KXRAINNYCM (not temperature). Coffee → coffee KXCOFFEEMON. Energy → natural gas KXNATGASMON oil Brent WTI. Fuel → diesel gasoline. Food → dairy milk grocery (NOT CPI/Fed). Demand → recession unemployment (NOT Fed rate cut). Interest Rates Rise → Fed decision/hike/EFFR/floating mortgage. Never put election/Ukraine in searchQuery unless the risk is political.
+"searchQuery" = keywords for short-dated Kalshi markets (horizon-aware). Rain → rain/rainfall/KXRAINNYCM (not temperature). Coffee → coffee KXCOFFEEMON. Energy → natural gas KXNATGASMON oil Brent WTI. Fuel → diesel gasoline. Food → dairy milk grocery (NOT CPI/Fed). Demand / Fewer Customers → recession KXRECSSNBER unemployment KXU3 GDP KXGDP retail sales KXRETAIL (NOT Fed rate cut). Interest Rates Rise → Fed decision/hike/EFFR/floating mortgage. Never put election/Ukraine in searchQuery unless the risk is political.
 
 Return STRICT JSON:
 {
@@ -456,7 +504,7 @@ Dollars to protect: $${input.notional}`;
         {
           role: "system",
           content:
-            "For any business the user describes, return JSON with all major hedgeable risks that apply. Reason from the business itself — never a fixed checklist. Use short plain risk names (e.g. Energy Costs Rise).",
+            "For any business the user describes, return JSON with all major hedgeable risks that apply. Reason from the business itself — never a fixed checklist. For car washes, retail, cafes, and other consumer SMBs always include Fewer Customers (recession/unemployment). Use short plain risk names (e.g. Energy Costs Rise).",
         },
         { role: "user", content: prompt },
       ],
@@ -468,7 +516,7 @@ Dollars to protect: $${input.notional}`;
       return heuristicRisks(input);
     }
     // Dedupe by simplified name; keep Gemini order (severity-weighted already by model)
-    const normalized = normalizeRiskExtraction(parsed.data, input.location);
+    const normalized = normalizeRiskExtraction(parsed.data, input.location, input.business);
     const seen = new Set<string>();
     normalized.risks = normalized.risks.filter((r) => {
       const key = r.name.toLowerCase();
