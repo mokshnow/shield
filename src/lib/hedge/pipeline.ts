@@ -238,6 +238,7 @@ export async function runHedgePipeline(
       marketTitle: title,
       marketTicker: market.ticker,
     });
+    if (!matchedRisk) continue;
     if (
       !marketMatchesRisk({
         marketTitle: title,
@@ -261,6 +262,8 @@ export async function runHedgePipeline(
       title,
       side: hedge.side,
       paysWhen,
+      yesSubTitle: market.yesSubTitle,
+      ticker: market.ticker,
     });
     const horizonFit = describeHorizonFit(closeTime, input.horizon);
     const locationNote = weatherProxyNote({

@@ -45,31 +45,197 @@ export function classifyMarket(title: string, ticker = ""): {
   return { isTemp, isRain, isLowTemp, isHighTemp };
 }
 
-/** Reject impossible pairings (e.g. Heavy Rain ↔ min-temp band). */
+const WEATHER_RISK =
+  /cold weather|hot weather|bad weather|inclement weather|heavy rain|\brain\b|precipitation/i;
+const DEMAND_RISK =
+  /recession|unemployment|u-?3|jobless|\bgdp\b|nber|retail sales|fewer customers|demand slow|economic slowdown/i;
+const RATES_RISK =
+  /interest rates?|fed rate|loan|mortgage|floating|fomc|effr|rate hike|rate cut/i;
+const ENERGY_RISK =
+  /energy|natural gas|fuel|diesel|gasoline|oil|electric|power|utility/i;
+const FUEL_RISK =
+  /diesel|fuel|gasoline|gas prices|oil prices|brent|wti|crude|aaagas/i;
+const UTILITY_ENERGY_RISK = /energy costs|natural gas|natgas|electric|utility|power/i;
+const FOOD_RISK = /food|dairy|coffee|milk|grocery/i;
+const FX_RISK =
+  /euro|yen|pound|dollar|currency|fx|forex|exchange rate|eur\/?usd|usd\/?jpy|gbp\/?usd/i;
+const COMMODITY_RISK = /gold|silver|copper|corn|wheat|commodity|input prices/i;
+
+function marketHay(title: string, ticker: string): string {
+  return `${title} ${ticker}`.toLowerCase();
+}
+
+/** Macro demand markets — recession, unemployment, GDP, retail; never weather. */
+export function isDemandMarket(title: string, ticker = ""): boolean {
+  const hay = marketHay(title, ticker);
+  const { isTemp, isRain } = classifyMarket(title, ticker);
+  if (isTemp || isRain) return false;
+  return /recession|nber|kxrecss|unemployment|u-?3|kxu3|jobless|\bgdp\b|kxgdp|retail sales|kxretail|consumer spend/.test(
+    hay,
+  );
+}
+
+export function isRatesMarket(title: string, ticker = ""): boolean {
+  const hay = marketHay(title, ticker);
+  const { isTemp, isRain } = classifyMarket(title, ticker);
+  if (isTemp || isRain) return false;
+  if (isDemandMarket(title, ticker)) return false;
+  return /kxfed|feddecision|fed hike|fed holds|federal funds|effr|fomc|rate hike|rate cut/.test(hay);
+}
+
+export function isFuelMarket(title: string, ticker = ""): boolean {
+  const hay = marketHay(title, ticker);
+  const { isTemp, isRain } = classifyMarket(title, ticker);
+  if (isTemp || isRain) return false;
+  return /diesel|gasoline|aaagas|fuel|kxdiesel|kxaaagas|brent|wti|crude|\boil\b|kxbrent|kxwti/.test(hay);
+}
+
+export function isUtilityEnergyMarket(title: string, ticker = ""): boolean {
+  const hay = marketHay(title, ticker);
+  const { isTemp, isRain } = classifyMarket(title, ticker);
+  if (isTemp || isRain) return false;
+  return /natural gas|natgas|electric|utility|power|kxnatgas/.test(hay);
+}
+
+export function isEnergyMarket(title: string, ticker = ""): boolean {
+  return isFuelMarket(title, ticker) || isUtilityEnergyMarket(title, ticker);
+}
+
+export function isFoodMarket(title: string, ticker = ""): boolean {
+  const hay = marketHay(title, ticker);
+  const { isTemp, isRain } = classifyMarket(title, ticker);
+  if (isTemp || isRain) return false;
+  return /coffee|dairy|milk|corn|grocery|food|kxcoffee/.test(hay);
+}
+
+export function isFxMarket(title: string, ticker = ""): boolean {
+  const hay = marketHay(title, ticker);
+  const { isTemp, isRain } = classifyMarket(title, ticker);
+  if (isTemp || isRain) return false;
+  if (isDemandMarket(title, ticker) || isRatesMarket(title, ticker)) return false;
+  if (isFoodMarket(title, ticker) || isFuelMarket(title, ticker)) return false;
+  return /eur\/?usd|usd\/?jpy|gbp\/?usd|aud\/?usd|fx|kxeur|kxusd|kxgbp|peso|yen|euro|pound|exchange/.test(
+    hay,
+  );
+}
+
+export function isCommodityMarket(title: string, ticker = ""): boolean {
+  const hay = marketHay(title, ticker);
+  const { isTemp, isRain } = classifyMarket(title, ticker);
+  if (isTemp || isRain) return false;
+  if (
+    isDemandMarket(title, ticker) ||
+    isRatesMarket(title, ticker) ||
+    isFxMarket(title, ticker) ||
+    isFoodMarket(title, ticker) ||
+    isFuelMarket(title, ticker) ||
+    isUtilityEnergyMarket(title, ticker)
+  ) {
+    return false;
+  }
+  return /gold|silver|copper|corn|wheat|kxgold|kxsilver|kxcopper|kxcorn|kxcoffee/.test(hay);
+}
+
+function riskMatchesEnergyMarket(riskLower: string, title: string, ticker: string): boolean {
+  if (FUEL_RISK.test(riskLower)) {
+    return isFuelMarket(title, ticker);
+  }
+  if (UTILITY_ENERGY_RISK.test(riskLower)) {
+    return isUtilityEnergyMarket(title, ticker) || isFuelMarket(title, ticker);
+  }
+  if (ENERGY_RISK.test(riskLower)) {
+    return isEnergyMarket(title, ticker);
+  }
+  return false;
+}
+
+/** Reject impossible pairings (e.g. Recession ↔ min-temp band, Heavy Rain ↔ temp). */
 export function marketMatchesRisk(input: {
   marketTitle: string;
   marketTicker: string;
   matchedRisk: string;
 }): boolean {
-  const { isTemp, isRain, isLowTemp, isHighTemp } = classifyMarket(
-    input.marketTitle,
-    input.marketTicker,
-  );
-  const risk = input.matchedRisk.toLowerCase();
+  const risk = input.matchedRisk.trim();
+  if (!risk) return false;
 
-  if (/heavy rain|\brain\b|inclement weather|precipitation/.test(risk)) {
+  const title = input.marketTitle;
+  const ticker = input.marketTicker;
+  const { isTemp, isRain, isLowTemp, isHighTemp } = classifyMarket(title, ticker);
+  const riskLower = risk.toLowerCase();
+
+  // Temperature markets only cover weather risks — never recession, rates, fuel, etc.
+  if (isTemp) {
+    if (!WEATHER_RISK.test(risk)) return false;
+    if (/heavy rain|\brain\b|inclement weather|precipitation/.test(riskLower)) return false;
+    if (/cold weather/.test(riskLower)) return isLowTemp || !isHighTemp;
+    if (/hot weather/.test(riskLower)) return isHighTemp || !isLowTemp;
+    if (/bad weather/.test(riskLower)) return true;
+    return false;
+  }
+
+  // Rain markets only cover rain / inclement weather risks
+  if (isRain) {
+    return /heavy rain|\brain\b|inclement weather|precipitation|bad weather/.test(riskLower);
+  }
+
+  // Demand / macro risks require matching macro markets — never temp, rain, Fed, diesel, FX
+  if (DEMAND_RISK.test(riskLower)) {
+    return isDemandMarket(title, ticker);
+  }
+  if (RATES_RISK.test(riskLower)) {
+    return isRatesMarket(title, ticker);
+  }
+  if (FX_RISK.test(riskLower)) {
+    return isFxMarket(title, ticker);
+  }
+  if (ENERGY_RISK.test(riskLower)) {
+    return riskMatchesEnergyMarket(riskLower, title, ticker);
+  }
+  if (FOOD_RISK.test(riskLower)) {
+    return isFoodMarket(title, ticker);
+  }
+  if (COMMODITY_RISK.test(riskLower)) {
+    return isCommodityMarket(title, ticker);
+  }
+
+  // Weather risks require weather markets
+  if (/heavy rain|\brain\b|inclement weather|precipitation/.test(riskLower)) {
     return isRain;
   }
-  if (/cold weather/.test(risk)) {
+  if (/cold weather/.test(riskLower)) {
     return isTemp && (isLowTemp || !isHighTemp);
   }
-  if (/hot weather/.test(risk)) {
+  if (/hot weather/.test(riskLower)) {
     return isTemp && (isHighTemp || !isLowTemp);
   }
-  if (/bad weather/.test(risk)) {
-    return isTemp || isRain;
+  if (/bad weather/.test(riskLower)) {
+    return isRain || isTemp;
   }
-  return true;
+
+  // Bidirectional: classified markets reject mismatched risk families
+  if (isDemandMarket(title, ticker)) {
+    return DEMAND_RISK.test(riskLower);
+  }
+  if (isRatesMarket(title, ticker)) {
+    return RATES_RISK.test(riskLower);
+  }
+  if (isFxMarket(title, ticker)) {
+    return FX_RISK.test(riskLower);
+  }
+  if (isFoodMarket(title, ticker)) {
+    return FOOD_RISK.test(riskLower);
+  }
+  if (isFuelMarket(title, ticker)) {
+    return FUEL_RISK.test(riskLower) || ENERGY_RISK.test(riskLower);
+  }
+  if (isUtilityEnergyMarket(title, ticker)) {
+    return UTILITY_ENERGY_RISK.test(riskLower) || ENERGY_RISK.test(riskLower);
+  }
+  if (isCommodityMarket(title, ticker)) {
+    return COMMODITY_RISK.test(riskLower) || FOOD_RISK.test(riskLower) || FUEL_RISK.test(riskLower);
+  }
+
+  return false;
 }
 
 /**
@@ -104,9 +270,186 @@ export function buildHedgeSummary(input: {
   return `Covers ${input.matchedRisk} — ${pays}.`;
 }
 
+const CITY_PREFIX =
+  /^(NYC|New York(?:\s+City)?|LA|Los Angeles|Chicago|Austin|Miami|Boston|Dallas|Houston|Seattle|Denver|SF|San Francisco|New Orleans)\b/i;
+
+function extractLocationFromTitle(title: string): string | null {
+  const m = title.match(CITY_PREFIX);
+  return m ? m[1]! : null;
+}
+
+function extractDateHintFromTitle(title: string): string | null {
+  const m = title.match(/\(([A-Za-z]{3,9})(?:\s+(\d{1,2}))?(?:,?\s*(\d{4}))?\)/);
+  if (!m) return null;
+  const [, month, day, year] = m;
+  if (day && year) return `${month} ${day}, ${year}`;
+  if (day) return `${month} ${day}`;
+  return month || null;
+}
+
+/** Add city/date from the market title when the outcome phrase stripped them. */
+function enrichOutcomeCondition(condition: string, title: string): string {
+  let out = condition;
+  const loc = extractLocationFromTitle(title);
+  const when = extractDateHintFromTitle(title);
+
+  if (loc && !out.toLowerCase().includes(loc.toLowerCase().slice(0, 3))) {
+    out = out.replace(
+      /^(rain|snow|precipitation|the low|the high)\b/i,
+      (_, lead: string) => `${lead} in ${loc}`,
+    );
+  }
+  if (when && !out.toLowerCase().includes(when.toLowerCase().slice(0, 3))) {
+    out = `${out} on ${when}`;
+  }
+  return out;
+}
+
+type HurtContext = {
+  profile: BusinessProfile;
+  biz: string;
+  service: string;
+  isRestaurant: boolean;
+};
+
+function businessHurtFromRisk(matchedRisk: string, ctx: HurtContext): string {
+  const risk = matchedRisk.toLowerCase();
+  const { profile, biz, service, isRestaurant } = ctx;
+
+  if (/heavy rain|\brain\b|precipitation|inclement weather|bad weather/.test(risk)) {
+    const label = risk.includes("rain") ? "Heavy rain" : matchedRisk;
+    if (profile === "trucking") {
+      return `${label} slows routes and cuts freight volume for ${biz}, so hauling revenue drops`;
+    }
+    if (profile === "carWash") {
+      return `${label} keeps cars dirty longer, so fewer people pay for washes at ${biz}`;
+    }
+    if (profile === "construction") {
+      return `${label} delays jobs and stalls billable work for ${biz}`;
+    }
+    if (isRestaurant) {
+      return `${label} keeps people home, so ${biz} serves fewer orders`;
+    }
+    if (profile === "consumer") {
+      return `${label} keeps people home, so ${service} see less revenue`;
+    }
+    return `${label} slows day-to-day work and cuts revenue at ${biz}`;
+  }
+
+  if (/cold weather/.test(risk)) {
+    if (profile === "trucking") {
+      return `Cold weather slows routes and cuts freight volume for ${biz}`;
+    }
+    if (profile === "carWash") return `Cold days mean fewer washes at ${biz}`;
+    if (profile === "construction") return `Cold weather slows outdoor work for ${biz}`;
+    if (isRestaurant) return `Cold weather keeps people home, so ${biz} serves fewer orders`;
+    if (profile === "consumer") return `Cold weather keeps customers away from ${service}`;
+    return `Cold weather disrupts operations and revenue at ${biz}`;
+  }
+
+  if (/hot weather/.test(risk)) {
+    if (profile === "trucking") {
+      return `Extreme heat slows drivers and cuts freight volume for ${biz}`;
+    }
+    if (profile === "carWash") return `Extreme heat leads to fewer washes at ${biz}`;
+    if (profile === "construction") return `Extreme heat slows outdoor work for ${biz}`;
+    if (isRestaurant) return `Extreme heat changes dining patterns, so ${biz} may see fewer orders`;
+    if (profile === "consumer") return `Extreme heat changes who shows up at ${service}`;
+    return `Extreme heat disrupts operations at ${biz}`;
+  }
+
+  if (/unemployment|u-?3|jobless/.test(risk)) {
+    if (profile === "trucking") {
+      return `Higher unemployment means less freight to haul, so revenue drops at ${biz}`;
+    }
+    if (profile === "carWash") return `Job losses mean fewer washes at ${biz}`;
+    if (profile === "construction") return `Job losses mean fewer projects for ${biz}`;
+    if (isRestaurant) return `When people lose jobs, they eat out less and ${biz} serves fewer orders`;
+    if (profile === "consumer") return `Job losses mean fewer customers for ${service}`;
+    return `Higher unemployment cuts spending that ${biz} relies on`;
+  }
+
+  if (/recession|nber|fewer customers|demand slow|economic slowdown/.test(risk)) {
+    if (profile === "trucking") {
+      return `A recession means less freight to haul, so revenue drops at ${biz}`;
+    }
+    if (profile === "carWash") return `A slowdown means fewer car washes at ${biz}`;
+    if (profile === "construction") return `A slowdown means fewer jobs and bids for ${biz}`;
+    if (isRestaurant) {
+      return `In a recession, people eat out less and ${biz} serves fewer orders`;
+    }
+    if (profile === "consumer") return `A slowdown means fewer customers for ${service}`;
+    return `An economic slowdown cuts demand and revenue at ${biz}`;
+  }
+
+  if (/\bgdp\b/.test(risk)) {
+    if (profile === "trucking") {
+      return `Weak GDP growth means less freight to haul for ${biz}`;
+    }
+    if (isRestaurant) return `Weak growth means people spend less dining out at ${biz}`;
+    if (profile === "consumer") return `Weak growth means fewer customers for ${service}`;
+    return `Weak GDP growth cuts spending that ${biz} relies on`;
+  }
+
+  if (/interest rates?|fed rate|loan|mortgage|floating/.test(risk)) {
+    return `Higher interest rates raise floating loan or mortgage payments for ${biz}`;
+  }
+
+  if (/energy costs|natural gas|electric|utility|power/.test(risk)) {
+    return `Higher power and utility bills cut into profit at ${biz}`;
+  }
+
+  if (/diesel|fuel|gas prices|gasoline|oil/.test(risk)) {
+    if (profile === "trucking") {
+      return `Higher fuel prices squeeze freight margins for ${biz}`;
+    }
+    return `Higher fuel and energy costs cut into profit at ${biz}`;
+  }
+
+  if (/coffee/.test(risk)) {
+    return `Higher coffee prices squeeze margins at ${biz}`;
+  }
+
+  if (/food|dairy|milk|grocery|input prices|commodity/.test(risk)) {
+    if (isRestaurant) {
+      return `Higher food and ingredient prices squeeze margins at ${biz}`;
+    }
+    return `Higher supply and input costs cut into profit at ${biz}`;
+  }
+
+  if (/euro|yen|pound|dollar|currency|fx|forex|exchange rate/.test(risk)) {
+    return `A weaker dollar or bad FX move raises import costs for ${biz}`;
+  }
+
+  return `${matchedRisk} can hurt revenue or margins at ${biz}`;
+}
+
+function hedgeBenefitSentence(
+  side: Side,
+  condition: string,
+  matchedRisk: string,
+  market: ReturnType<typeof classifyMarket>,
+): string {
+  const sideLabel = side.toUpperCase();
+  const riskLower = matchedRisk.toLowerCase();
+
+  if (market.isTemp && /cold weather/.test(riskLower) && side === "no") {
+    const hay = condition.toLowerCase();
+    if (/outside|or above|or below|not in/.test(hay)) {
+      return `Buying ${sideLabel} pays when ${condition} — including colder readings — so the payout can offset business lost to cold weather`;
+    }
+  }
+
+  if (/\bgdp\b/.test(riskLower) && side === "yes") {
+    return `Buying ${sideLabel} pays when ${condition}; only use this if stronger growth would actually hurt ${matchedRisk.toLowerCase()} for your business`;
+  }
+
+  return `Buying ${sideLabel} pays when ${condition}, so the payout can help offset losses from ${matchedRisk.toLowerCase()}`;
+}
+
 /**
  * Deeper "Why This Hedge" copy: market outcome → how it hits this business → why the contract helps.
- * Plain sentences any owner can follow. Works for any business + market pair.
+ * Composed from the specific market strike, matched risk, business profile, and side — not canned templates.
  */
 export function buildWhyHedge(input: {
   business: string;
@@ -114,191 +457,28 @@ export function buildWhyHedge(input: {
   title: string;
   side: Side;
   paysWhen: string;
+  yesSubTitle?: string;
+  ticker?: string;
 }): string {
   const biz = cleanBusinessLabel(input.business);
   const service = businessServicePhrase(biz);
   const profile = businessProfile(biz);
-  const market = classifyMarket(input.title);
-  const hay = `${input.title} ${input.matchedRisk} ${input.paysWhen}`.toLowerCase();
-  const outcome = marketOutcomePhrases(input).yes;
-  const paysBit = input.paysWhen.replace(/^Buy\s+(YES|NO)\s*[—\-]\s*/i, "").replace(/\.$/, "").trim();
+  const isRestaurant = isFoodServiceBusiness(input.business);
+  const market = classifyMarket(input.title, input.ticker || "");
 
-  if (/unemployment|u-?3|jobless/.test(hay)) {
-    return (
-      `If unemployment rises, people lose jobs and income. ` +
-      `Spending drops on ${service}. ` +
-      `This contract ${paysBit}, so the payout can help when demand falls.`
-    );
-  }
+  const phrases = marketOutcomePhrases({
+    title: input.title,
+    yesSubTitle: input.yesSubTitle,
+    ticker: input.ticker,
+  });
+  const rawCondition = input.side === "yes" ? phrases.yes : phrases.no;
+  const condition = enrichOutcomeCondition(rawCondition, input.title);
 
-  if (/recession|nber/.test(hay)) {
-    return (
-      `If a recession hits, people cut back on spending. ` +
-      `That means lower demand for ${service}. ` +
-      `This contract ${paysBit}, so you get paid if the economy turns down.`
-    );
-  }
+  const hurtCtx: HurtContext = { profile, biz, service, isRestaurant };
+  const hurt = businessHurtFromRisk(input.matchedRisk, hurtCtx);
+  const benefit = hedgeBenefitSentence(input.side, condition, input.matchedRisk, market);
 
-  if (/\bgdp\b/.test(hay)) {
-    if (input.side === "no") {
-      return (
-        `If GDP growth stays weak, people and businesses spend less. ` +
-        `That means lower demand for ${service}. ` +
-        `This contract ${paysBit}, so the payout can help in a slowdown.`
-      );
-    }
-    return (
-      `Strong GDP usually means healthier spending. ` +
-      `This contract ${paysBit}. Use it only if that outcome lines up with how ${biz} gets hurt.`
-    );
-  }
-
-  if (market.isRain) {
-    switch (profile) {
-      case "trucking":
-        return (
-          `If rain and snow pick up, routes slow and shipping volume drops. ` +
-          `That cuts freight revenue for ${service}. ` +
-          `This contract ${paysBit}, so you get paid when wet weather disrupts hauling.`
-        );
-      case "carWash":
-        return (
-          `If rain and snow pick up, fewer people need a wash. ` +
-          `That means less revenue for ${service}. ` +
-          `This contract ${paysBit}, so you get paid when weather cuts demand.`
-        );
-      case "construction":
-        return (
-          `If rain and snow pick up, jobs get delayed and work slows. ` +
-          `That means less revenue for ${service}. ` +
-          `This contract ${paysBit}, so you get paid when weather disrupts work.`
-        );
-      case "consumer":
-        return (
-          `If rain and snow pick up, people put off visits. ` +
-          `That means less revenue for ${service}. ` +
-          `This contract ${paysBit}, so you get paid when weather cuts demand.`
-        );
-      default:
-        return (
-          `If rain and snow pick up, day-to-day operations slow down. ` +
-          `That hurts revenue for ${service}. ` +
-          `This contract ${paysBit}, so you get paid when wet weather disrupts business.`
-        );
-    }
-  }
-
-  if (market.isTemp) {
-    const isColdStrike = /<\s*\d+|below\b|or below/i.test(hay);
-    const isWarmStrike = />\s*\d+|above\b|or above/i.test(hay);
-    const isBucket = /-B\d/i.test(input.title + input.paysWhen) || /\d+\s*[-–to]+\s*\d+\s*°/i.test(hay);
-    const demandHit =
-      profile === "trucking"
-        ? `routes slow and freight volume drops for ${service}`
-        : profile === "carWash"
-          ? `fewer washes for ${service}`
-          : profile === "construction"
-            ? `outdoor work slows for ${service}`
-            : profile === "consumer"
-              ? `fewer customers show up for ${service}`
-              : `operations slow for ${service}`;
-    if (/cold weather/i.test(input.matchedRisk)) {
-      if (input.side === "no" && (isWarmStrike || isBucket)) {
-        return (
-          `If it gets colder than this mild temperature range, ${demandHit}. ` +
-          `Buying NO means you get paid when the reading is not in that warmer band — including when it turns cold. ` +
-          `This contract ${paysBit}, so the payout can help when cold weather hurts business.`
-        );
-      }
-      if (input.side === "yes" && isColdStrike) {
-        return (
-          `If temperatures turn cold, ${demandHit}. ` +
-          `This contract ${paysBit}, so you get paid when cold weather hurts business.`
-        );
-      }
-      return (
-        `Cold weather means ${demandHit}. ` +
-        `This contract ${paysBit}. Prefer “below X°” (buy YES) or mild bands / “above X°” (buy NO).`
-      );
-    }
-    if (/hot weather/i.test(input.matchedRisk)) {
-      const heatHit =
-        profile === "trucking"
-          ? `extreme heat slows drivers and cuts freight volume for ${service}`
-          : profile === "carWash"
-            ? `extreme heat leads to fewer washes for ${service}`
-            : profile === "construction"
-              ? `extreme heat slows outdoor work for ${service}`
-              : profile === "consumer"
-                ? `extreme heat changes who shows up for ${service}`
-                : `extreme heat disrupts operations for ${service}`;
-      return (
-        `If it gets very hot, ${heatHit}. ` +
-        `This contract ${paysBit}, so the payout can help when heat hurts your business.`
-      );
-    }
-    return (
-      `Extreme temperatures disrupt operations. ` +
-      `That can hurt ${service}. ` +
-      `This contract ${paysBit}, so the payout can help when weather keeps business away.`
-    );
-  }
-
-  if (
-    /fed funds|federal funds|effr|rate hike|fed hike|fed holds|interest/.test(hay) ||
-    /interest rates|fed rate/.test(input.matchedRisk.toLowerCase())
-  ) {
-    if (/holds? rates|maintain|0\s*bps/.test(hay) && input.side === "no") {
-      return (
-        `If the Fed does not hold rates steady, borrowing can get more expensive. ` +
-        `Floating mortgage or loan payments for ${biz} can go up. ` +
-        `Buying NO here ${paysBit}, so the payout can offset higher payments.`
-      );
-    }
-    if (/\bhike\b|25\s*bps/.test(hay)) {
-      return (
-        `If the Fed hikes rates, floating mortgage or loan payments cost more. ` +
-        `That squeezes cash for ${biz}. ` +
-        `This contract ${paysBit}, so the payout can help when financing gets more expensive.`
-      );
-    }
-    return (
-      `If interest rates rise, floating mortgage or loan payments cost more. ` +
-      `That squeezes cash for ${biz}. ` +
-      `This contract ${paysBit}, so the payout can help when financing gets more expensive.`
-    );
-  }
-
-  if (/natural gas|nat ?gas|energy|electric|power|brent|wti|oil|diesel|gasoline|fuel|gas above|gas price/.test(hay)) {
-    return (
-      `If energy or fuel prices rise, your bills and input costs go up. ` +
-      `That cuts into profit for ${biz}. ` +
-      `This contract ${paysBit}, so you get paid when those costs jump.`
-    );
-  }
-
-  if (/coffee|bean/.test(hay)) {
-    return (
-      `If coffee prices rise, what you pay for beans goes up. ` +
-      `That squeezes margins for ${biz}. ` +
-      `This contract ${paysBit}, so the payout can help when bean costs jump.`
-    );
-  }
-
-  if (/eur|usd|jpy|gbp|fx|peso|yen|euro|pound|exchange/.test(hay)) {
-    return (
-      `If exchange rates move against you, imports or overseas costs get more expensive. ` +
-      `That hurts cash flow for ${biz}. ` +
-      `This contract ${paysBit}, so the payout can offset a bad FX move.`
-    );
-  }
-
-  // Generic fallback tied to the matched risk
-  return (
-    `This market is linked to your “${input.matchedRisk}” risk. ` +
-    `If ${outcome || "that outcome"} happens, it can hurt ${biz}. ` +
-    `This contract ${paysBit}, so the payout can help when that risk hits.`
-  );
+  return `This contract pays if ${condition}. ${hurt}. ${benefit}.`;
 }
 
 /** Prompt suffix from ShieldApp — split here, never with /ing business/ (corrupts "Trucking"). */
@@ -533,6 +713,11 @@ function marketOutcomePhrase(title: string): string {
     "",
   );
 
+  // "Recession in 2025" → "a recession is declared in 2025"
+  t = t.replace(/^recession in (\d{4})$/i, "a recession is declared in $1");
+  t = t.replace(/^recession by (.+)$/i, "a recession is declared by $1");
+  t = t.replace(/^nber declares recession/i, "a recession is declared");
+
   // "rain above 5 inches" → "rain is above 5 inches"
   if (
     /\b(above|below|over|under|between)\b/i.test(t) &&
@@ -540,6 +725,12 @@ function marketOutcomePhrase(title: string): string {
   ) {
     t = t.replace(/\b(above|below|over|under|between)\b/i, "is $1");
   }
+
+  // Commodity price strikes: lowercase the commodity name (after "is" is inserted)
+  t = t.replace(
+    /^(Coffee|Diesel|Gasoline|Oil|Corn|Wheat|Milk|Gold|Silver|Copper|Natural gas)\s+is\s+/i,
+    (_, c: string) => `${c.toLowerCase()} is `,
+  );
 
   // "real GDP increase by more than 2.5%" → "GDP growth is above 2.5%"
   t = t.replace(
@@ -641,67 +832,81 @@ export function alignRiskToMarket(input: {
   const pick = (...patterns: RegExp[]) =>
     names.find((n) => patterns.some((p) => p.test(n))) || null;
 
-  const isRates = /fed|effr|fomc|interest|bps|hike|rate cut|federal funds/.test(
-    `${input.marketTitle} ${input.marketTicker}`.toLowerCase(),
-  );
-  const isDemand = /recession|unemployment|u-?3|gdp|nber|retail sales/.test(
-    `${input.marketTitle} ${input.marketTicker}`.toLowerCase(),
-  );
-  const isEnergy = /natural gas|natgas|brent|wti|oil|diesel|gasoline|fuel|energy|electric/.test(
-    `${input.marketTitle} ${input.marketTicker}`.toLowerCase(),
-  );
-  const isFoodCmd =
-    /coffee|dairy|milk|corn|grocery|food/.test(
-      `${input.marketTitle} ${input.marketTicker}`.toLowerCase(),
-    ) &&
-    !isTemp &&
-    !isRates;
+  const title = input.marketTitle;
+  const ticker = input.marketTicker;
+  const marketDemand = isDemandMarket(title, ticker);
+  const marketRates = isRatesMarket(title, ticker);
+  const marketFx = isFxMarket(title, ticker);
+  const marketFood = isFoodMarket(title, ticker);
+  const marketFuel = isFuelMarket(title, ticker);
+  const marketUtility = isUtilityEnergyMarket(title, ticker);
 
   if (isTemp) {
-    // Temperature markets never cover Heavy Rain — remap to Cold/Hot/Bad Weather
     if (isLowTemp) {
-      return pick(/cold weather/i, /bad weather/i, /inclement/i) || pick(/weather/i) || input.riskName;
+      return pick(/cold weather/i, /bad weather/i, /inclement/i) || pick(/weather/i) || "";
     }
     if (isHighTemp) {
-      return pick(/hot weather/i, /bad weather/i) || pick(/weather/i) || input.riskName;
+      return pick(/hot weather/i, /bad weather/i) || pick(/weather/i) || "";
     }
     return (
       pick(/cold weather/i, /hot weather/i, /bad weather/i, /inclement/i) ||
       pick(/weather/i) ||
-      input.riskName
+      ""
     );
   }
 
   if (isRain) {
-    return pick(/heavy rain|rain|inclement|weather/i) || input.riskName;
+    return pick(/heavy rain|rain|inclement|bad weather/i) || "";
   }
 
-  if (isDemand && !isRates) {
-    return pick(/^recession$/i, /fewer customers/i, /unemployment/i, /demand/i) || input.riskName;
+  if (marketDemand) {
+    return pick(/^recession$/i, /fewer customers/i, /unemployment/i, /demand/i) || "";
   }
 
-  if (isRates) {
-    return pick(/interest rates|fed rate|loan|mortgage/i) || input.riskName;
+  if (marketRates) {
+    return pick(/interest rates|fed rate|loan|mortgage/i) || "";
   }
 
-  if (isEnergy) {
-    return pick(/energy|natural gas|fuel|oil|diesel|gas prices/i) || input.riskName;
+  if (marketFx) {
+    return (
+      pick(/euro|yen|pound|dollar|currency|fx/i) ||
+      pick(/eur\/?usd|usd\/?jpy|gbp\/?usd/i) ||
+      ""
+    );
   }
 
-  if (isFoodCmd) {
-    return pick(/food|dairy|coffee|milk/i) || input.riskName;
+  if (marketFood) {
+    return pick(/food|dairy|coffee|milk/i) || "";
   }
 
-  // Reject clearly impossible pairings from the model
-  if (/food|dairy|coffee bean/i.test(input.riskName) && isTemp) {
-    return pick(/cold|hot|weather/i) || input.riskName;
-  }
-  if (/energy|fuel|natural gas/i.test(input.riskName) && isTemp) {
-    return pick(/cold|hot|weather/i) || input.riskName;
-  }
-  if (/heavy rain|inclement|\brain\b/i.test(input.riskName) && isTemp) {
-    return pick(/cold weather|hot weather|bad weather|inclement/i) || input.riskName;
+  if (marketFuel) {
+    return (
+      pick(/diesel|fuel|gas prices|gasoline|oil prices|oil/i) ||
+      pick(/energy|natural gas/i) ||
+      ""
+    );
   }
 
-  return input.riskName;
+  if (marketUtility) {
+    return pick(/energy costs|energy|natural gas|electric|utility|power/i) || "";
+  }
+
+  if (isCommodityMarket(title, ticker)) {
+    return (
+      pick(/gold|silver|copper|corn|wheat|commodity|input prices|coffee|food|diesel|fuel|oil/i) ||
+      ""
+    );
+  }
+
+  // Unknown market type — only keep the label if it still passes the gate
+  if (
+    marketMatchesRisk({
+      marketTitle: title,
+      marketTicker: ticker,
+      matchedRisk: input.riskName,
+    })
+  ) {
+    return input.riskName;
+  }
+  return "";
 }

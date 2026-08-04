@@ -1,4 +1,12 @@
-import { classifyMarket, marketMatchesRisk, midStrikeScore } from "@/lib/hedge/explain";
+import {
+  classifyMarket,
+  isDemandMarket,
+  isFxMarket,
+  isFuelMarket,
+  isRatesMarket,
+  marketMatchesRisk,
+  midStrikeScore,
+} from "@/lib/hedge/explain";
 import { severityRankFromMap } from "@/lib/hedge/severity";
 import { cleanKalshiText, shortenDisplayTitle } from "@/lib/kalshi/titles";
 import { shouldSkipMarket } from "@/lib/markets/filters";
@@ -170,6 +178,10 @@ type RankScoringEnv = {
   wantColdHedge: boolean;
   wantHeatHedge: boolean;
   wantRainHedge: boolean;
+  wantFuelHedge: boolean;
+  wantFxHedge: boolean;
+  wantFoodHedge: boolean;
+  wantEnergyHedge: boolean;
   horizonMonths: ReturnType<typeof parseHorizonMonths>;
   severityByRisk: Map<string, string>;
   weather: ReturnType<typeof resolveWeatherHub>;
@@ -194,6 +206,12 @@ function buildRankScoringEnv(context?: RankContext): RankScoringEnv {
     wantColdHedge: /cold weather|temperatures stay cold|low temp|below 50/i.test(riskText),
     wantHeatHedge: /hot weather|extreme heat|temperatures stay hot|heat wave/i.test(riskText),
     wantRainHedge: /heavy rain|inclement|\brain\b|precip/i.test(riskText),
+    wantFuelHedge: /diesel|fuel prices|gas prices|gasoline|oil prices|brent|wti|crude/i.test(riskText),
+    wantFxHedge: /euro|yen|pound|currency|fx|forex|exchange|eur\/?usd|usd\/?jpy|gbp\/?usd/i.test(
+      riskText,
+    ),
+    wantFoodHedge: /food costs|dairy|milk|grocery|coffee bean/i.test(riskText),
+    wantEnergyHedge: /energy costs|natural gas|natgas|electric|utility|power/i.test(riskText),
     horizonMonths: parseHorizonMonths(context?.horizon),
     severityByRisk: new Map(
       (context?.risks?.risks || []).map((r) => [r.name.toLowerCase(), r.severity] as const),
@@ -295,6 +313,59 @@ export function scoreCandidate(
   ) {
     boost -= 1.2;
   }
+  if (
+    /diesel|fuel|gas prices|gasoline|oil prices|brent|wti|crude/i.test(c.matchedRisk || "") &&
+    classifyMarket(c.title, c.ticker).isTemp
+  ) {
+    boost -= 1.5;
+  }
+  if (
+    /interest|fed rate|loan|mortgage/i.test(c.matchedRisk || "") &&
+    isDemandMarket(c.title, c.ticker)
+  ) {
+    boost -= 1.25;
+  }
+  if (
+    /recession|fewer customers|unemployment|demand/i.test(c.matchedRisk || "") &&
+    isRatesMarket(c.title, c.ticker)
+  ) {
+    boost -= 1.25;
+  }
+  if (
+    /euro|yen|pound|currency|fx/i.test(c.matchedRisk || "") &&
+    !isFxMarket(c.title, c.ticker)
+  ) {
+    boost -= 1.2;
+  }
+  if (e.wantFuelHedge && classifyMarket(c.title, c.ticker).isTemp) {
+    boost -= 1.35;
+  }
+  if (e.wantFxHedge && !isFxMarket(c.title, c.ticker) && !/eur|jpy|gbp|fx|peso|yen|euro/.test(hay)) {
+    boost -= 1.0;
+  }
+  if (e.wantFoodHedge && /temp|temperature|highny|lowtnyc|°/.test(hay)) {
+    boost -= 1.25;
+  }
+  if (
+    e.wantEnergyHedge &&
+    /temp|temperature|highny|lowtnyc|°/.test(hay) &&
+    !(/\brain\b|precip|kxrain/.test(hay))
+  ) {
+    boost -= 1.35;
+  }
+  if (e.wantHikeHedge && isDemandMarket(c.title, c.ticker)) {
+    boost -= 1.0;
+  }
+  if (e.wantDemandHedge && isRatesMarket(c.title, c.ticker) && !e.wantHikeHedge) {
+    boost -= 0.85;
+  }
+  if (
+    e.wantDemandHedge &&
+    isFuelMarket(c.title, c.ticker) &&
+    !/diesel|fuel|gas|oil|energy/.test(c.matchedRisk || "")
+  ) {
+    boost -= 0.75;
+  }
   if (e.wantColdHedge) {
     const coldYes = /<\s*\d+|below\b|or below/i.test(hay);
     const warmYes = />\s*\d+|above\b|or above/i.test(hay);
@@ -369,6 +440,12 @@ export function scoreCandidate(
     if (/recession|nber|kxrecss|unemployment|u-?3|kxu3|jobless/i.test(hay)) boost += 0.65;
     if (/\bgdp\b|kxgdp/i.test(hay) && !/kxfed|feddecision|federal funds/i.test(hay)) boost += 0.4;
     if (/retail sales|kxretail/i.test(hay)) boost += 0.45;
+    if (
+      /temp|temperature|highny|lowtnyc|hightatl|minimum temperature|maximum temperature|°/.test(hay) &&
+      !(/\brain\b|precip|kxrain/.test(hay))
+    ) {
+      boost -= 1.5;
+    }
     if (/kxfed|feddecision|fed hike|federal funds|effr|fomc/i.test(hay) && !e.wantHikeHedge) {
       boost -= 0.5;
     }

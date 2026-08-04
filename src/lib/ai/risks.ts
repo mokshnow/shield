@@ -415,7 +415,7 @@ const COFFEE_SEARCH_QUERY = "coffee KXCOFFEEMON coffee bean price";
 const FOOD_SEARCH_QUERY = "dairy milk food grocery coffee corn";
 
 const ENERGY_SEARCH_QUERY =
-  "natural gas KXNATGASMON energy oil Brent WTI electricity utility power";
+  "natural gas KXNATGASMON KXNATGAS electricity utility power energy";
 
 const INTEREST_RATE_SEARCH_QUERY =
   "Fed rate hike FOMC decision KXFEDDECISION FEDHIKE EFFR federal funds interest rates meeting floating mortgage";

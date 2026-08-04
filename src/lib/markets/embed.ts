@@ -1,4 +1,11 @@
 import { getEmbedModel, getLlmClient } from "@/lib/ai/client";
+import {
+  isDemandMarket,
+  isFxMarket,
+  isFuelMarket,
+  isRatesMarket,
+  marketMatchesRisk,
+} from "@/lib/hedge/explain";
 import { ensureMarketIndex, saveMarketIndex } from "./index";
 import { shouldSkipMarket } from "./filters";
 import {
@@ -202,8 +209,20 @@ function keywordScore(
   ) {
     score -= 0.55;
   }
+  // Demand / recession risk queries must not retrieve temperature or rain markets
   if (
-    /recession|unemployment|gdp|consumer|retail sales|fewer customers|demand/.test(query) &&
+    /recession|unemployment|gdp|consumer|retail sales|fewer customers|demand|nber|economic slowdown/.test(
+      query,
+    ) &&
+    /temp|temperature|highny|lowtnyc|hightatl|minimum temperature|maximum temperature|high temp|low temp|°/.test(
+      hay,
+    ) &&
+    !(/\brain\b|precip|kxrain/.test(hay))
+  ) {
+    score -= 1.35;
+  }
+  if (
+    /recession|unemployment|gdp|consumer|retail|fewer customers|demand/.test(query) &&
     /recession|unemployment|u-?3|gdp|retail|consumer|nber|kxu3|kxgdp|kxrecss|kxretail/.test(hay)
   ) {
     score += 0.55;
@@ -244,6 +263,69 @@ function keywordScore(
   }
   if (/food|dairy|milk|grocery/.test(query) && /kxfed|feddecision|federal funds|election/.test(hay)) {
     score -= 0.5;
+  }
+  // FX risk queries must not retrieve macro/weather/commodity fillers
+  if (
+    /fx|forex|currency|eurusd|usdjpy|gbpusd|exchange|euro|yen|pound/.test(query) &&
+    !/eur|jpy|gbp|fx|peso|yen|euro|pound|exchange|kxeur|kxusd|kxgbp/.test(hay)
+  ) {
+    score -= 1.0;
+  }
+  if (
+    /fx|forex|currency|eurusd|usdjpy|gbpusd|exchange|euro|yen|pound/.test(query) &&
+    /temp|temperature|highny|lowtnyc|recession|unemployment|kxfed|feddecision|diesel|aaagas/.test(
+      hay,
+    )
+  ) {
+    score -= 1.25;
+  }
+  if (/fx|forex|currency|eurusd|usdjpy|gbpusd|exchange/.test(query) && isFxMarket(market.title, market.ticker)) {
+    score += 0.55;
+  }
+  // Fuel/diesel risk must not retrieve temperature markets
+  if (
+    /diesel|fuel|gasoline|gas price|aaagas|kxdiesel|kxaaagas|oil prices|brent|wti/.test(query) &&
+    /temp|temperature|highny|lowtnyc|hightatl|minimum temperature|maximum temperature|°/.test(hay) &&
+    !(/\brain\b|precip|kxrain/.test(hay))
+  ) {
+    score -= 1.35;
+  }
+  // Energy (utility) risk must not retrieve temperature as energy proxy
+  if (
+    /energy costs|natural gas|natgas|electric|utility|power/.test(query) &&
+    /temp|temperature|highny|lowtnyc|°/.test(hay) &&
+    !(/\brain\b|precip|kxrain|natgas|electric|utility/.test(hay))
+  ) {
+    score -= 1.25;
+  }
+  // Rates risk must not retrieve recession/demand markets
+  if (
+    wantsRates &&
+    isDemandMarket(market.title, market.ticker) &&
+    !/hike|interest|fed|effr|fomc/.test(query)
+  ) {
+    score -= 1.0;
+  }
+  // Demand risk must not retrieve Fed markets (already partial) or FX
+  if (
+    /recession|unemployment|gdp|consumer|retail|fewer customers|demand/.test(query) &&
+    isRatesMarket(market.title, market.ticker) &&
+    !wantsRates
+  ) {
+    score -= 0.85;
+  }
+  if (
+    /recession|unemployment|gdp|consumer|retail|fewer customers|demand/.test(query) &&
+    isFxMarket(market.title, market.ticker)
+  ) {
+    score -= 0.75;
+  }
+  if (
+    /recession|unemployment|gdp|consumer|retail|fewer customers|demand/.test(query) &&
+    isFuelMarket(market.title, market.ticker) &&
+    !/diesel|fuel|gas|oil|energy/.test(query)
+  ) {
+    score -= 0.65;
   }
 
   score += horizonFitScore(market.closeTime, horizonMonths);
@@ -319,6 +401,15 @@ export async function retrieveMarketsForRisks(
     shortlist = shortlist.slice(0, topK);
 
     for (const item of shortlist) {
+      if (
+        !marketMatchesRisk({
+          marketTitle: item.title,
+          marketTicker: item.ticker,
+          matchedRisk: item.matchedRisk,
+        })
+      ) {
+        continue;
+      }
       const existing = byTicker.get(item.ticker);
       if (!existing || item.score > existing.score) {
         byTicker.set(item.ticker, item);
