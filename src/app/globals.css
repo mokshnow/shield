@@ -390,7 +390,7 @@ body::before {
 }
 
 .card-chance {
-  font-size: 0.82rem;
+  font-size: 0.92rem;
   font-weight: 600;
   color: var(--fog);
   font-variant-numeric: tabular-nums;

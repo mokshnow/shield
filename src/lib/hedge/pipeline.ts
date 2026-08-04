@@ -24,6 +24,7 @@ import {
   resolveMatchedRisk,
   type HorizonFit,
 } from "./explain";
+import { severityRankForMatchedRisk } from "./severity";
 import { sizeBinaryHedge, type Side } from "./size";
 
 export type HedgeRequest = {
@@ -91,18 +92,6 @@ type RankedPick = {
   caveat: string;
   matchedRisk?: string;
 };
-
-const SEVERITY_RANK: Record<string, number> = { high: 0, medium: 1, low: 2 };
-
-function riskSeverityOrder(
-  matchedRisk: string | undefined,
-  risks: { name: string; severity: string }[],
-): number {
-  if (!matchedRisk) return 9;
-  const key = matchedRisk.toLowerCase();
-  const hit = risks.find((r) => r.name.toLowerCase() === key);
-  return hit ? (SEVERITY_RANK[hit.severity] ?? 9) : 9;
-}
 
 export async function runHedgePipeline(
   input: HedgeRequest & { risks?: RiskExtraction },
@@ -302,7 +291,7 @@ export async function runHedgePipeline(
       volume,
       openInterest,
       kalshiUrl: kalshiMarketUrl(market.ticker, market.eventTicker),
-      _sev: riskSeverityOrder(matchedRisk, risks.risks),
+      _sev: severityRankForMatchedRisk(matchedRisk, risks.risks),
       _mid: midStrikeScore(sized.askPrice),
     });
   }

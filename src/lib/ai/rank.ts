@@ -1,4 +1,5 @@
 import { classifyMarket, marketMatchesRisk, midStrikeScore } from "@/lib/hedge/explain";
+import { severityRankFromMap } from "@/lib/hedge/severity";
 import { cleanKalshiText, shortenDisplayTitle } from "@/lib/kalshi/titles";
 import { shouldSkipMarket } from "@/lib/markets/filters";
 import {
@@ -352,6 +353,17 @@ function seriesKey(market: RetrievedMarket): string {
   return market.seriesTicker || market.eventTicker.split("-")[0] || market.ticker;
 }
 
+function compareBySeverityThenBoost(
+  a: { boost: number; matchedRisk?: string },
+  b: { boost: number; matchedRisk?: string },
+  severityByRisk: Map<string, string>,
+): number {
+  const sevA = severityRankFromMap(a.matchedRisk, severityByRisk);
+  const sevB = severityRankFromMap(b.matchedRisk, severityByRisk);
+  if (sevA !== sevB) return sevA - sevB;
+  return b.boost - a.boost;
+}
+
 function pickScoredCandidates(
   scored: { c: RetrievedMarket; boost: number }[],
   max: number,
@@ -416,8 +428,14 @@ function heuristicRank(candidates: RetrievedMarket[], max = 5, context?: RankCon
   const scored = [...candidates]
     .filter((c) => c.title.length < 160)
     .filter((c) => !shouldSkipMarket(c))
-    .map((c) => ({ c, boost: scoreCandidate(c, context, env) }))
-    .sort((a, b) => b.boost - a.boost);
+    .map((c) => ({ c, boost: scoreCandidate(c, context, env), matchedRisk: c.matchedRisk }))
+    .sort((a, b) =>
+      compareBySeverityThenBoost(
+        { boost: a.boost, matchedRisk: a.matchedRisk },
+        { boost: b.boost, matchedRisk: b.matchedRisk },
+        env.severityByRisk,
+      ),
+    );
 
   const picked = pickScoredCandidates(scored, max);
   const hedges = picked.map((row, i) => toHeuristicRankedHedge(row.c, row.boost, i, context));
@@ -453,9 +471,15 @@ function hybridRankLlmPicks(
       ) {
         return [];
       }
-      return [{ hedge: h, market, boost: scoreCandidate(market, context, env) }];
+      return [{ hedge: h, market, boost: scoreCandidate(market, context, env), matchedRisk }];
     })
-    .sort((a, b) => b.boost - a.boost);
+    .sort((a, b) =>
+      compareBySeverityThenBoost(
+        { boost: a.boost, matchedRisk: a.matchedRisk },
+        { boost: b.boost, matchedRisk: b.matchedRisk },
+        env.severityByRisk,
+      ),
+    );
 
   const seriesSeen = new Set<string>();
   const tickerSeen = new Set<string>();
