@@ -211,6 +211,18 @@ function ensureConsumerDemandRisk(
   };
 }
 
+const SEVERITY_ORDER: Record<"high" | "medium" | "low", number> = {
+  high: 0,
+  medium: 1,
+  low: 2,
+};
+
+function sortRisksBySeverity(risks: RiskFactor[]): RiskFactor[] {
+  return [...risks].sort(
+    (a, b) => (SEVERITY_ORDER[a.severity] ?? 9) - (SEVERITY_ORDER[b.severity] ?? 9),
+  );
+}
+
 function normalizeRiskExtraction(
   data: RiskExtraction,
   location?: string,
@@ -224,11 +236,15 @@ function normalizeRiskExtraction(
       description: simplifyRiskDescription(r.description),
     })),
   };
-  return ensureConsumerDemandRisk(
+  const withDemand = ensureConsumerDemandRisk(
     normalized,
     business || data.businessSummary || "",
     location,
   );
+  return {
+    ...withDemand,
+    risks: sortRisksBySeverity(withDemand.risks),
+  };
 }
 
 function heuristicRisks(input: {
@@ -458,7 +474,7 @@ For cafes, restaurants, car washes, ice cream, retail shops, salons, gyms, and s
 - Also prioritize rain/weather (when outdoor or wash/walk-in), key inputs, energy/utilities, and Interest Rates Rise (mortgage / floating loan) when relevant.
 - Do NOT invent election risks unless politics is mentioned. Fed markets belong only under an Interest Rates risk — never as a filler for coffee, rain, food, or demand.
 
-Return 3–6 major risks. Prefer complete coverage of the important exposures over a short partial list.
+Return 3–6 major risks. List high-severity risks first, then medium, then low. Prefer complete coverage of the important exposures over a short partial list.
 Avoid sports/entertainment markets unless clearly relevant.
 Only include risks that could plausibly map to public prediction markets (macro, weather, commodities, FX, rates, politics).
 
@@ -515,15 +531,17 @@ Dollars to protect: $${input.notional}`;
     if (!parsed.success) {
       return heuristicRisks(input);
     }
-    // Dedupe by simplified name; keep Gemini order (severity-weighted already by model)
+    // Dedupe by simplified name; normalize already sorts high → medium → low
     const normalized = normalizeRiskExtraction(parsed.data, input.location, input.business);
     const seen = new Set<string>();
-    normalized.risks = normalized.risks.filter((r) => {
-      const key = r.name.toLowerCase();
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    });
+    normalized.risks = sortRisksBySeverity(
+      normalized.risks.filter((r) => {
+        const key = r.name.toLowerCase();
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      }),
+    );
     return normalized;
   } catch {
     // Gemini free tier often returns 429 — keep the demo working via heuristics
