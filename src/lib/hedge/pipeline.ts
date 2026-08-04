@@ -1,7 +1,11 @@
 import { extractRisks } from "@/lib/ai/risks";
 import type { RiskExtraction } from "@/lib/ai/risks";
 import { pickHedgeSide, rankHedges } from "@/lib/ai/rank";
-import { generateWhyHedges, type WhyHedgeInput } from "@/lib/ai/whyHedge";
+import {
+  generateWhyHedges,
+  normalizeWhyHedgeTicker,
+  type WhyHedgeInput,
+} from "@/lib/ai/whyHedge";
 import { fetchLiveQuotes, kalshiMarketUrl } from "@/lib/kalshi/client";
 import { shortenDisplayTitle } from "@/lib/kalshi/titles";
 import { formatEffrContext, getCurrentEffr } from "@/lib/macro/effr";
@@ -317,7 +321,8 @@ export async function runHedgePipeline(
 
   const whyHedgeByTicker = await generateWhyHedges(whyHedgeInputs);
   for (const pick of sizedPicks) {
-    pick.whyHedge = whyHedgeByTicker.get(pick.ticker) || pick.whyHedge;
+    pick.whyHedge =
+      whyHedgeByTicker.get(normalizeWhyHedgeTicker(pick.ticker)) ?? pick.whyHedge;
   }
 
   // High-severity first, then mid-priced strikes, then relevance

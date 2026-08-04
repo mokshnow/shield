@@ -25,6 +25,11 @@ const WhyHedgeBatchSchema = z.object({
 const BOILERPLATE_PREFIX =
   /^(?:here(?:'s| is)|this (?:hedge|contract|market)|why this hedge:?|explanation:?)\s*[:\-—]?\s*/i;
 
+/** Normalize Kalshi tickers for consistent map keys and LLM row matching. */
+export function normalizeWhyHedgeTicker(ticker: string): string {
+  return ticker.trim().toUpperCase();
+}
+
 /** Strip LLM framing; keep the explanation body. */
 function stripBoilerplate(text: string): string {
   let t = text.replace(/\s+/g, " ").trim();
@@ -54,35 +59,49 @@ function hasWrongSideClaim(text: string, side: Side): boolean {
   );
 }
 
+type ValidationResult = { ok: string } | { fail: string };
+
 /** Reject wrong-side claims and exact compositional fallback clones. */
-function validateWhyHedge(text: string, input: WhyHedgeInput, relaxed = false): string | null {
+function validateWhyHedgeDetailed(
+  text: string,
+  input: WhyHedgeInput,
+  relaxed = false,
+): ValidationResult {
   let t = stripBoilerplate(text);
-  if (!t) return null;
+  if (!t) return { fail: "empty after strip" };
 
   const len = t.length;
   const minLen = relaxed ? 25 : 30;
   const maxLen = relaxed ? 600 : 550;
-  if (len < minLen || len > maxLen) return null;
+  if (len < minLen) return { fail: `too short (${len} < ${minLen})` };
+  if (len > maxLen) return { fail: `too long (${len} > ${maxLen})` };
 
   const sentences = countSentences(t);
-  if (!relaxed && (sentences < 1 || sentences > 5)) return null;
-  if (relaxed && sentences < 1) return null;
+  if (!relaxed && (sentences < 1 || sentences > 5)) {
+    return { fail: `sentence count ${sentences} out of range` };
+  }
+  if (relaxed && sentences < 1) return { fail: "no sentences" };
 
-  if (hasWrongSideClaim(t, input.side)) return null;
+  if (hasWrongSideClaim(t, input.side)) return { fail: "wrong side claim" };
 
   // Exact compositional clone from buildWhyHedge — not polished Gemini copy
   if (
     !relaxed &&
     /^this contract pays if .+\. .+\. buying (?:YES|NO) pays when/i.test(t)
   ) {
-    return null;
+    return { fail: "compositional template" };
   }
 
   if (!t.endsWith(".") && !t.endsWith("!") && !t.endsWith("?")) {
     t = `${t}.`;
   }
 
-  return t;
+  return { ok: t };
+}
+
+function validateWhyHedge(text: string, input: WhyHedgeInput, relaxed = false): string | null {
+  const result = validateWhyHedgeDetailed(text, input, relaxed);
+  return "ok" in result ? result.ok : null;
 }
 
 function fallbackWhyHedge(input: WhyHedgeInput): string {
@@ -97,9 +116,23 @@ function fallbackWhyHedge(input: WhyHedgeInput): string {
   });
 }
 
+function applyFallbacks(
+  items: WhyHedgeInput[],
+  result: Map<string, string>,
+  llmAccepted: Set<string>,
+  reason: string,
+): void {
+  for (const item of items) {
+    const key = normalizeWhyHedgeTicker(item.ticker);
+    if (llmAccepted.has(key)) continue;
+    result.set(key, fallbackWhyHedge(item));
+    console.warn(`[whyHedge] fallback ${key}: ${reason}`);
+  }
+}
+
 function buildWhyHedgePrompt(business: string, items: WhyHedgeInput[]): string {
   const payload = items.map((item) => ({
-    ticker: item.ticker,
+    ticker: normalizeWhyHedgeTicker(item.ticker),
     marketTitle: item.title,
     matchedRisk: item.matchedRisk,
     side: item.side.toUpperCase(),
@@ -125,6 +158,7 @@ Accuracy rules (critical):
 - side and paysWhen define when THIS hedge pays. Never describe the opposite side paying.
 - matchedRisk is what hurts the business; the contract should help offset that hurt when paysWhen occurs.
 - Use the exact market strike/threshold from paysWhen — do not swap above/below or YES/NO meaning.
+- Echo each ticker EXACTLY as given (same spelling and casing).
 
 Return STRICT JSON:
 {
@@ -168,13 +202,18 @@ export async function generateWhyHedges(
   const result = new Map<string, string>();
   if (items.length === 0) return result;
 
-  for (const item of items) {
-    result.set(item.ticker, fallbackWhyHedge(item));
+  const llmAccepted = new Set<string>();
+
+  if (!hasLlmKey()) {
+    console.warn(
+      "[whyHedge] No LLM key (set GEMINI_API_KEY or OPENAI_API_KEY in .env.local and restart the dev server)",
+    );
+    applyFallbacks(items, result, llmAccepted, "no LLM key");
+    return result;
   }
 
-  if (!hasLlmKey()) return result;
-
   const business = items[0]?.business || "your business";
+  const byTicker = new Map(items.map((i) => [normalizeWhyHedgeTicker(i.ticker), i]));
 
   try {
     const client = getOpenAI();
@@ -190,43 +229,63 @@ export async function generateWhyHedges(
     try {
       parsedJson = parseLlmJsonContent(text);
     } catch (parseErr) {
-      console.warn("[whyHedge] Failed to parse LLM JSON; using compositional fallback.", {
+      console.warn("[whyHedge] Failed to parse LLM JSON; compositional fallback.", {
         preview: text.slice(0, 200),
         error: parseErr instanceof Error ? parseErr.message : String(parseErr),
       });
+      applyFallbacks(items, result, llmAccepted, "LLM JSON parse failed");
       return result;
     }
 
     const parsed = WhyHedgeBatchSchema.safeParse(parsedJson);
     if (!parsed.success) {
-      console.warn("[whyHedge] LLM JSON failed schema validation; using compositional fallback.", {
+      console.warn("[whyHedge] LLM JSON failed schema validation; compositional fallback.", {
         issues: parsed.error.issues.slice(0, 3),
       });
+      applyFallbacks(items, result, llmAccepted, "LLM schema validation failed");
       return result;
     }
 
-    const byTicker = new Map(items.map((i) => [i.ticker, i]));
-    let llmAccepted = 0;
-    const rejectionReasons: string[] = [];
+    const returnedTickers = new Set<string>();
 
     for (const row of parsed.data.explanations) {
-      const input = byTicker.get(row.ticker);
-      if (!input) continue;
+      const key = normalizeWhyHedgeTicker(row.ticker);
+      returnedTickers.add(key);
+      const input = byTicker.get(key);
+      if (!input) {
+        console.warn(`[whyHedge] LLM returned unknown ticker "${row.ticker}" (normalized: ${key})`);
+        continue;
+      }
+
+      const strict = validateWhyHedgeDetailed(row.whyHedge, input);
       const validated =
-        validateWhyHedge(row.whyHedge, input) ||
-        validateWhyHedge(row.whyHedge, input, true);
+        "ok" in strict ? strict.ok : validateWhyHedge(row.whyHedge, input, true);
       if (validated) {
-        result.set(row.ticker, validated);
-        llmAccepted++;
+        result.set(key, validated);
+        llmAccepted.add(key);
+        console.info(`[whyHedge] LLM ${key} (${validated.length} chars)`);
       } else {
-        rejectionReasons.push(row.ticker);
+        const reason =
+          "fail" in strict ? strict.fail : "relaxed validation failed";
+        console.warn(`[whyHedge] fallback ${key}: validation failed (${reason})`, {
+          preview: row.whyHedge.slice(0, 120),
+        });
       }
     }
 
-    if (llmAccepted === 0 && items.length > 0) {
-      console.warn("[whyHedge] All LLM explanations failed validation; compositional fallback in use.", {
-        tickers: items.map((i) => i.ticker),
-        rejected: rejectionReasons,
+    for (const item of items) {
+      const key = normalizeWhyHedgeTicker(item.ticker);
+      if (llmAccepted.has(key)) continue;
+      const reason = returnedTickers.has(key)
+        ? "validation failed"
+        : "ticker missing from LLM response";
+      result.set(key, fallbackWhyHedge(item));
+      console.warn(`[whyHedge] fallback ${key}: ${reason}`);
+    }
+
+    if (llmAccepted.size === 0 && items.length > 0) {
+      console.warn("[whyHedge] All tickers used compositional fallback.", {
+        tickers: items.map((i) => normalizeWhyHedgeTicker(i.ticker)),
         rawExplanations: parsed.data.explanations.map((e) => ({
           ticker: e.ticker,
           length: e.whyHedge.length,
@@ -235,9 +294,10 @@ export async function generateWhyHedges(
       });
     }
   } catch (err) {
-    console.warn("[whyHedge] LLM request failed; using compositional fallback.", {
+    console.warn("[whyHedge] LLM request failed; compositional fallback.", {
       error: err instanceof Error ? err.message : String(err),
     });
+    applyFallbacks(items, result, llmAccepted, "LLM request failed");
   }
 
   return result;
