@@ -125,11 +125,18 @@ function heuristicRank(
     );
 
   const horizonMonths = parseHorizonMonths(context?.horizon);
+  const severityByRisk = new Map(
+    (context?.risks?.risks || []).map((r) => [r.name.toLowerCase(), r.severity] as const),
+  );
   const scored = [...candidates]
     .filter((c) => c.title.length < 160) // drop multi-condition mega markets
     .filter((c) => !shouldSkipMarket(c))
     .map((c) => {
     let boost = c.score;
+    const matchedSev = severityByRisk.get((c.matchedRisk || "").toLowerCase());
+    if (matchedSev === "high") boost += 0.55;
+    else if (matchedSev === "medium") boost += 0.15;
+    else if (matchedSev === "low") boost -= 0.1;
     const hay = `${c.title} ${c.ticker} ${c.category} ${c.seriesTicker || ""} ${c.yesSubTitle || ""}`.toLowerCase();
     if (/austin|texas/.test(loc) && /austin|texas|hurcoasttex|dallas|houston/.test(hay)) boost += 0.5;
     if (/heat|outdoor|temp|venue|wedding/.test(loc) && (/>\s*\d+|above|high temp|heat|maximum temperature/.test(hay))) {
@@ -333,6 +340,7 @@ Rules:
   * If hurt by FX (stronger USD / weaker foreign currency): buy NO on EURUSD/GBPUSD "above"; for USDJPY "above" buy YES (more yen per dollar = stronger USD).
   * If hurt by rising commodity prices: buy YES on oil/gold/gas "above X".
   * Never buy YES on "Fed holds rates" when the user is hurt by rates going up.
+- Prefer hedges that cover high-severity risks first; list those markets before medium/low in the hedges array.
 - For car wash / retail / cafe / restaurant / salon / gym (cyclical consumer SMBs): STRONGLY prefer recession, unemployment (KXU3), and GDP markets for "Fewer Customers" — ahead of Fed rate markets.
 - Prefer "Fed funds above X%" (or exact hike 25bps) over "holds rates" for floating-rate risk.
 - Never recommend "hike >25bps" / mega-hike buckets — the Fed almost always moves in 25bps steps.

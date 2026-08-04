@@ -74,6 +74,18 @@ type RankedPick = {
   matchedRisk?: string;
 };
 
+const SEVERITY_RANK: Record<string, number> = { high: 0, medium: 1, low: 2 };
+
+function riskSeverityOrder(
+  matchedRisk: string | undefined,
+  risks: { name: string; severity: string }[],
+): number {
+  if (!matchedRisk) return 9;
+  const key = matchedRisk.toLowerCase();
+  const hit = risks.find((r) => r.name.toLowerCase() === key);
+  return hit ? (SEVERITY_RANK[hit.severity] ?? 9) : 9;
+}
+
 export async function runHedgePipeline(
   input: HedgeRequest & { risks?: RiskExtraction },
 ): Promise<HedgeResponse> {
@@ -140,7 +152,13 @@ export async function runHedgePipeline(
           matchedRisk: c.matchedRisk,
         };
       }),
-  ];
+  ].sort((a, b) => {
+    const sev =
+      riskSeverityOrder(a.matchedRisk, risks.risks) -
+      riskSeverityOrder(b.matchedRisk, risks.risks);
+    if (sev !== 0) return sev;
+    return (b.relevance || 0) - (a.relevance || 0);
+  });
 
   const needsEffr = picks.some((h) => {
     const m = byTicker.get(h.ticker);
@@ -227,6 +245,14 @@ export async function runHedgePipeline(
       kalshiUrl: kalshiMarketUrl(market.ticker, market.eventTicker),
     });
   }
+
+  recommendations.sort((a, b) => {
+    const sev =
+      riskSeverityOrder(a.matchedRisk, risks.risks) -
+      riskSeverityOrder(b.matchedRisk, risks.risks);
+    if (sev !== 0) return sev;
+    return b.relevance - a.relevance;
+  });
 
   return {
     businessSummary: risks.businessSummary,
