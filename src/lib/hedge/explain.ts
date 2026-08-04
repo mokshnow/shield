@@ -5,6 +5,71 @@ import {
 } from "@/lib/markets/horizon";
 import type { Side } from "./size";
 
+type BusinessProfile = "trucking" | "carWash" | "construction" | "consumer" | "generic";
+
+function businessProfile(business: string): BusinessProfile {
+  const b = cleanBusinessLabel(business).toLowerCase();
+  if (/truck|fleet|freight|logistics|hauling|courier|delivery fleet/.test(b)) return "trucking";
+  if (/car wash|auto detail|detailing/.test(b)) return "carWash";
+  if (/construction|contractor|roofing|landscap|lawn care|plumb|hvac install/.test(b)) {
+    return "construction";
+  }
+  if (
+    /salon|barber|spa|nail|gym|fitness|yoga|coffee|cafe|café|restaurant|food service|ice cream|gelato|bakery|retail|shop|store|boutique|hotel|motel|hospitality|venue|wedding/.test(
+      b,
+    )
+  ) {
+    return "consumer";
+  }
+  return "generic";
+}
+
+/** Classify a Kalshi market from title + ticker (not matchedRisk — "Heavy Rain" must not imply rain). */
+export function classifyMarket(title: string, ticker = ""): {
+  isTemp: boolean;
+  isRain: boolean;
+  isLowTemp: boolean;
+  isHighTemp: boolean;
+} {
+  const hay = `${title} ${ticker}`.toLowerCase();
+  const isTemp = /temp|temperature|°|highny|lowtnyc|hightatl|highaus|hightlax|lowtlax|highmia|highchi/.test(
+    hay,
+  );
+  const isRain = /\brain\b|precip|kxrain|rainfall|inches/.test(hay) && !isTemp;
+  const isLowTemp =
+    isTemp && /low|lowest|minimum|below|<\s*\d+|lowtnyc|lowtlax|lowlax/.test(hay);
+  const isHighTemp =
+    isTemp && /high|highest|maximum|above|>\s*\d+|highny|hightatl|highaus|highmia|highchi/.test(hay);
+  return { isTemp, isRain, isLowTemp, isHighTemp };
+}
+
+/** Reject impossible pairings (e.g. Heavy Rain ↔ min-temp band). */
+export function marketMatchesRisk(input: {
+  marketTitle: string;
+  marketTicker: string;
+  matchedRisk: string;
+}): boolean {
+  const { isTemp, isRain, isLowTemp, isHighTemp } = classifyMarket(
+    input.marketTitle,
+    input.marketTicker,
+  );
+  const risk = input.matchedRisk.toLowerCase();
+
+  if (/heavy rain|\brain\b|inclement weather|precipitation/.test(risk)) {
+    return isRain;
+  }
+  if (/cold weather/.test(risk)) {
+    return isTemp && (isLowTemp || !isHighTemp);
+  }
+  if (/hot weather/.test(risk)) {
+    return isTemp && (isHighTemp || !isLowTemp);
+  }
+  if (/bad weather/.test(risk)) {
+    return isTemp || isRain;
+  }
+  return true;
+}
+
 /**
  * One plain line: when this Kalshi contract pays (market outcome — not business impact).
  * Example: "Buy YES — pays if rain is above 5 inches."
@@ -51,6 +116,8 @@ export function buildWhyHedge(input: {
 }): string {
   const biz = cleanBusinessLabel(input.business);
   const service = businessServicePhrase(biz);
+  const profile = businessProfile(biz);
+  const market = classifyMarket(input.title);
   const hay = `${input.title} ${input.matchedRisk} ${input.paysWhen}`.toLowerCase();
   const outcome = marketOutcomePhrase(input.title);
   const paysBit = input.paysWhen.replace(/^Buy\s+(YES|NO)\s*[—\-]\s*/i, "").replace(/\.$/, "").trim();
@@ -85,19 +152,94 @@ export function buildWhyHedge(input: {
     );
   }
 
-  if (/\brain\b|precip|inches/.test(hay)) {
-    return (
-      `If rain and snow pick up, people put off visits. ` +
-      `That means less revenue for ${service}. ` +
-      `This contract ${paysBit}, so you get paid when weather cuts demand.`
-    );
+  if (market.isRain) {
+    switch (profile) {
+      case "trucking":
+        return (
+          `If rain and snow pick up, routes slow and shipping volume drops. ` +
+          `That cuts freight revenue for ${service}. ` +
+          `This contract ${paysBit}, so you get paid when wet weather disrupts hauling.`
+        );
+      case "carWash":
+        return (
+          `If rain and snow pick up, fewer people need a wash. ` +
+          `That means less revenue for ${service}. ` +
+          `This contract ${paysBit}, so you get paid when weather cuts demand.`
+        );
+      case "construction":
+        return (
+          `If rain and snow pick up, jobs get delayed and work slows. ` +
+          `That means less revenue for ${service}. ` +
+          `This contract ${paysBit}, so you get paid when weather disrupts work.`
+        );
+      case "consumer":
+        return (
+          `If rain and snow pick up, people put off visits. ` +
+          `That means less revenue for ${service}. ` +
+          `This contract ${paysBit}, so you get paid when weather cuts demand.`
+        );
+      default:
+        return (
+          `If rain and snow pick up, day-to-day operations slow down. ` +
+          `That hurts revenue for ${service}. ` +
+          `This contract ${paysBit}, so you get paid when wet weather disrupts business.`
+        );
+    }
   }
 
-  if (/temp|temperature|heat|cold|°/.test(hay)) {
+  if (market.isTemp) {
+    const isColdStrike = /<\s*\d+|below\b|or below/i.test(hay);
+    const isWarmStrike = />\s*\d+|above\b|or above/i.test(hay);
+    const isBucket = /-B\d/i.test(input.title + input.paysWhen) || /\d+\s*[-–to]+\s*\d+\s*°/i.test(hay);
+    const demandHit =
+      profile === "trucking"
+        ? `routes slow and freight volume drops for ${service}`
+        : profile === "carWash"
+          ? `fewer washes for ${service}`
+          : profile === "construction"
+            ? `outdoor work slows for ${service}`
+            : profile === "consumer"
+              ? `fewer customers show up for ${service}`
+              : `operations slow for ${service}`;
+    if (/cold weather/i.test(input.matchedRisk)) {
+      if (input.side === "no" && (isWarmStrike || isBucket)) {
+        return (
+          `If it gets colder than this mild temperature range, ${demandHit}. ` +
+          `Buying NO means you get paid when the reading is not in that warmer band — including when it turns cold. ` +
+          `This contract ${paysBit}, so the payout can help when cold weather hurts business.`
+        );
+      }
+      if (input.side === "yes" && isColdStrike) {
+        return (
+          `If temperatures turn cold, ${demandHit}. ` +
+          `This contract ${paysBit}, so you get paid when cold weather hurts business.`
+        );
+      }
+      return (
+        `Cold weather means ${demandHit}. ` +
+        `This contract ${paysBit}. Prefer “below X°” (buy YES) or mild bands / “above X°” (buy NO).`
+      );
+    }
+    if (/hot weather/i.test(input.matchedRisk)) {
+      const heatHit =
+        profile === "trucking"
+          ? `extreme heat slows drivers and cuts freight volume for ${service}`
+          : profile === "carWash"
+            ? `extreme heat leads to fewer washes for ${service}`
+            : profile === "construction"
+              ? `extreme heat slows outdoor work for ${service}`
+              : profile === "consumer"
+                ? `extreme heat changes who shows up for ${service}`
+                : `extreme heat disrupts operations for ${service}`;
+      return (
+        `If it gets very hot, ${heatHit}. ` +
+        `This contract ${paysBit}, so the payout can help when heat hurts your business.`
+      );
+    }
     return (
-      `Extreme temperatures change who shows up. ` +
-      `That can cut visits for ${service}. ` +
-      `This contract ${paysBit}, so the payout can help when weather keeps customers away.`
+      `Extreme temperatures disrupt operations. ` +
+      `That can hurt ${service}. ` +
+      `This contract ${paysBit}, so the payout can help when weather keeps business away.`
     );
   }
 
@@ -158,16 +300,44 @@ export function buildWhyHedge(input: {
   );
 }
 
+/** Prompt suffix from ShieldApp — split here, never with /ing business/ (corrupts "Trucking"). */
+const PROMPT_BOILERPLATE =
+  /\.\s*Identify the (?:main hedgeable|major) risks\b[\s\S]*$/i;
+
+const PROMPT_PREFIX =
+  /^(.+?)\s+business\.\s*Identify the (?:main hedgeable|major) risks\b/i;
+
 /**
  * Strip API prompt boilerplate so UI copy never shows internal instructions.
  * e.g. "Car Wash business. Identify the main hedgeable risks…" → "Car Wash"
  */
 export function cleanBusinessLabel(business: string): string {
-  let b = business.replace(/\s+/g, " ").trim();
-  b = b.replace(/\bIdentify the main hedgeable risks[\s\S]*$/i, "").trim();
-  b = b.replace(/\bIdentify the major risks[\s\S]*$/i, "").trim();
+  const raw = business.replace(/\s+/g, " ").trim();
+
+  // Prefer prefix capture — never touches "-ing" inside words like "Trucking".
+  const fromPrompt = raw.match(PROMPT_PREFIX);
+  if (fromPrompt?.[1]) return fromPrompt[1].trim() || "your business";
+
+  let b = raw;
+
+  // Freeform text: anchored cut at ". Identify …" if present.
+  const cut = b.search(PROMPT_BOILERPLATE);
+  if (cut >= 0) {
+    b = b.slice(0, cut).trim();
+  } else {
+    b = b.replace(/\bIdentify the main hedgeable risks[\s\S]*$/i, "").trim();
+    b = b.replace(/\bIdentify the major risks[\s\S]*$/i, "").trim();
+  }
+
   b = b.replace(/[.]+$/g, "").trim();
   b = b.replace(/\s+business$/i, "").trim();
+
+  // Guard: if a bad strip merged "ing" + "Ident…" into "ign", restore the -ing word.
+  if (/[a-z]{3,}ign$/i.test(b) && !/\b\w+ign\b/i.test(raw)) {
+    const stem = b.slice(0, -3);
+    if (new RegExp(`\\b${stem}ing\\b`, "i").test(raw)) b = `${stem}ing`;
+  }
+
   return b || "your business";
 }
 
@@ -176,7 +346,8 @@ function businessServicePhrase(business: string): string {
   const b = cleanBusinessLabel(business).toLowerCase();
   if (/car wash|auto detail|detailing/.test(b)) return "services like car washes";
   if (/coffee|cafe|café/.test(b)) return "coffee shops like yours";
-  if (/restaurant|diner|food service|bakery|ice cream|gelato/.test(b)) return "restaurants and food spots like yours";
+  if (/ice cream|gelato/.test(b)) return "ice cream";
+  if (/restaurant|diner|food service|bakery/.test(b)) return "restaurants and food spots like yours";
   if (/salon|barber|spa|nail/.test(b)) return "salons and shops like yours";
   if (/gym|fitness|yoga/.test(b)) return "gyms and fitness studios like yours";
   if (/hotel|motel|hospitality/.test(b)) return "hotels and stays like yours";
@@ -294,6 +465,9 @@ export function resolveMatchedRisk(input: {
   fromRanker?: string;
   fromRetrieval?: string;
   riskNames: string[];
+  /** Market title/ticker so we can reject impossible pairings (e.g. food risk ↔ temperature). */
+  marketTitle?: string;
+  marketTicker?: string;
 }): string {
   const names = input.riskNames;
   const normalize = (s: string) => s.trim().toLowerCase();
@@ -314,12 +488,100 @@ export function resolveMatchedRisk(input: {
     return hit || null;
   };
 
-  return (
+  const raw =
     exact(input.fromRanker) ||
     exact(input.fromRetrieval) ||
     fuzzy(input.fromRanker) ||
     fuzzy(input.fromRetrieval) ||
     names[0] ||
-    "Risk"
+    "Risk";
+
+  return alignRiskToMarket({
+    riskName: raw,
+    riskNames: names,
+    marketTitle: input.marketTitle || "",
+    marketTicker: input.marketTicker || "",
+  });
+}
+
+/**
+ * Keep risk labels honest: temperature ≠ food costs, rain ≠ rates, etc.
+ */
+export function alignRiskToMarket(input: {
+  riskName: string;
+  riskNames: string[];
+  marketTitle: string;
+  marketTicker: string;
+}): string {
+  const { isTemp, isRain, isLowTemp, isHighTemp } = classifyMarket(
+    input.marketTitle,
+    input.marketTicker,
   );
+  const names = input.riskNames;
+  const pick = (...patterns: RegExp[]) =>
+    names.find((n) => patterns.some((p) => p.test(n))) || null;
+
+  const isRates = /fed|effr|fomc|interest|bps|hike|rate cut|federal funds/.test(
+    `${input.marketTitle} ${input.marketTicker}`.toLowerCase(),
+  );
+  const isDemand = /recession|unemployment|u-?3|gdp|nber|retail sales/.test(
+    `${input.marketTitle} ${input.marketTicker}`.toLowerCase(),
+  );
+  const isEnergy = /natural gas|natgas|brent|wti|oil|diesel|gasoline|fuel|energy|electric/.test(
+    `${input.marketTitle} ${input.marketTicker}`.toLowerCase(),
+  );
+  const isFoodCmd =
+    /coffee|dairy|milk|corn|grocery|food/.test(
+      `${input.marketTitle} ${input.marketTicker}`.toLowerCase(),
+    ) &&
+    !isTemp &&
+    !isRates;
+
+  if (isTemp) {
+    // Temperature markets never cover Heavy Rain — remap to Cold/Hot/Bad Weather
+    if (isLowTemp) {
+      return pick(/cold weather/i, /bad weather/i, /inclement/i) || pick(/weather/i) || input.riskName;
+    }
+    if (isHighTemp) {
+      return pick(/hot weather/i, /bad weather/i) || pick(/weather/i) || input.riskName;
+    }
+    return (
+      pick(/cold weather/i, /hot weather/i, /bad weather/i, /inclement/i) ||
+      pick(/weather/i) ||
+      input.riskName
+    );
+  }
+
+  if (isRain) {
+    return pick(/heavy rain|rain|inclement|weather/i) || input.riskName;
+  }
+
+  if (isDemand && !isRates) {
+    return pick(/^recession$/i, /fewer customers/i, /unemployment/i, /demand/i) || input.riskName;
+  }
+
+  if (isRates) {
+    return pick(/interest rates|fed rate|loan|mortgage/i) || input.riskName;
+  }
+
+  if (isEnergy) {
+    return pick(/energy|natural gas|fuel|oil|diesel|gas prices/i) || input.riskName;
+  }
+
+  if (isFoodCmd) {
+    return pick(/food|dairy|coffee|milk/i) || input.riskName;
+  }
+
+  // Reject clearly impossible pairings from the model
+  if (/food|dairy|coffee bean/i.test(input.riskName) && isTemp) {
+    return pick(/cold|hot|weather/i) || input.riskName;
+  }
+  if (/energy|fuel|natural gas/i.test(input.riskName) && isTemp) {
+    return pick(/cold|hot|weather/i) || input.riskName;
+  }
+  if (/heavy rain|inclement|\brain\b/i.test(input.riskName) && isTemp) {
+    return pick(/cold weather|hot weather|bad weather|inclement/i) || input.riskName;
+  }
+
+  return input.riskName;
 }

@@ -121,17 +121,52 @@ function keywordScore(
   if (/\brain\b|precip|rainfall|inches/.test(query) && (/\brain\b|precip|rainfall|inches|kxrain/.test(hay))) {
     score += 0.5;
   }
-  // Don't treat rain or energy risk as a temperature match
+  // Rain-only risk queries must not retrieve temperature markets
   if (
-    /\brain\b|precip|rainfall|energy|electric|utility|power|natural gas/.test(query) &&
+    /heavy rain|inclement weather|rainfall|\brain\b.*inches|kxrain/.test(query) &&
     /temp|temperature|highny|lowtnyc|hightatl|minimum temperature|maximum temperature/.test(hay) &&
     !(/\brain\b|precip|kxrain/.test(hay))
   ) {
-    score -= 0.55;
+    score -= 1.25;
   }
-  // Car wash: low/min temp is the wrong direction (they do better when hot)
-  if (/car wash|auto detail|detailing/.test(query) && /low|minimum|below|lowtnyc/.test(hay) && /temp|temperature/.test(hay)) {
-    score -= 0.7;
+  // Don't treat rain, energy, or food-cost risk as a temperature match
+  if (
+    /\brain\b|precip|rainfall|energy|electric|utility|power|natural gas|food|dairy|milk|grocery|coffee bean|costs? rise|prices? rise/.test(
+      query,
+    ) &&
+    /temp|temperature|highny|lowtnyc|hightatl|minimum temperature|maximum temperature/.test(hay) &&
+    !(/\brain\b|precip|kxrain/.test(hay)) &&
+    !(/cold|heat|weather|temp/.test(query) && !/food|dairy|energy|grocery|coffee/.test(query))
+  ) {
+    score -= 0.75;
+  }
+  // Food / dairy costs never map to weather temperature markets
+  if (/food|dairy|milk|grocery/.test(query) && /temp|temperature|highny|lowtnyc|°/.test(hay)) {
+    score -= 1.0;
+  }
+  // Cold Weather risk queries: prefer true cold strikes (<X); mild bands weaker
+  if (/cold weather|temperatures stay cold|low temp|below 50|overnight lows/.test(query)) {
+    if (/<\s*\d+|below\b|or below/i.test(hay) && /temp|temperature|minimum|lowt/.test(hay)) {
+      score += 0.75;
+    }
+    if (/>\s*\d+|above\b|or above/i.test(hay) && /temp|temperature|minimum|lowt/.test(hay)) {
+      score += 0.2;
+    }
+    if (/-B\d/i.test(market.ticker) || /\d+\s*[-–to]+\s*\d+\s*°/i.test(hay)) {
+      score -= 0.15;
+    }
+    if (/high|highest|maximum|highny|hightatl|highaus|highmia/.test(hay) && /temp|temperature/.test(hay) && !/minimum|lowt/.test(hay)) {
+      score -= 0.95;
+    }
+  }
+  // Hot Weather risk queries: prefer high / above strikes
+  if (/hot weather|extreme heat|heat wave|temperatures stay hot/.test(query)) {
+    if (/>\s*\d+|above\b|or above|high|highest|maximum/i.test(hay) && /temp|temperature/.test(hay)) {
+      score += 0.65;
+    }
+    if (/<\s*\d+|below\b|or below|low|lowest|minimum/i.test(hay) && /temp|temperature/.test(hay)) {
+      score -= 0.6;
+    }
   }
   // Hard-reject election / geopolitics fillers unless the risk is political
   const wantsPolitics = /election|vote|politic|regulation|tariff|nominee|president/.test(query);

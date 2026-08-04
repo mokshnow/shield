@@ -1,4 +1,4 @@
-import { midStrikeScore } from "@/lib/hedge/explain";
+import { classifyMarket, marketMatchesRisk, midStrikeScore } from "@/lib/hedge/explain";
 import { cleanKalshiText, shortenDisplayTitle } from "@/lib/kalshi/titles";
 import { shouldSkipMarket } from "@/lib/markets/filters";
 import {
@@ -47,9 +47,15 @@ export function pickHedgeSide(
       riskBlob,
     );
   const hurtByCut = /rate cut|lower rates hurt|saver|deposit|bank net interest/i.test(riskBlob);
-  const hurtByRain = /\brain\b|precip|car wash/i.test(riskBlob);
+  // Driven by risk names / hurtIf — works for any line of business
+  const hurtByRain = /heavy rain|inclement|bad weather|\brain\b|precip/i.test(riskBlob);
+  const hurtByCold =
+    /cold weather|temperatures stay cold|temperatures stay cold or drop|overnight lows|low temp|below 50/i.test(
+      riskBlob,
+    );
+  const hurtByHeat = /hot weather|extreme heat|temperatures stay hot|heat wave/i.test(riskBlob);
   const hurtByDemand =
-    /fewer customers|recession|unemployment|demand slow|consumer spend|retail sales|cyclical|discretionary/i.test(
+    /fewer customers|recession|unemployment|demand slow|consumer spend|retail sales|cyclical|economic slowdown/i.test(
       riskBlob,
     );
   const hurtByFxStrongUsd =
@@ -73,6 +79,27 @@ export function pickHedgeSide(
   const isCut = /\bcut\b|rate cut/i.test(hay) && !isHold;
   const isFundsAbove = /fed funds above|above \d/i.test(hay) && /fed|funds|kxfed/i.test(hay);
   const isRainAbove = /\brain\b/i.test(hay) && /above/i.test(hay);
+  // Min/max temp series — strike direction must match the weather risk
+  const isMinTempMarket =
+    /minimum temperature|lowest temp|low temp|lowtnyc|lowtlax|\blowlax\b/i.test(hay);
+  const isMaxTempMarket =
+    /maximum temperature|highest temp|high temp|highny|hightatl|highaus|highmia|highchi/i.test(hay);
+  // YES pays when it is actually cold
+  const isColdStrike =
+    (/temp|temperature|°/i.test(hay) || isMinTempMarket) &&
+    (/<\s*\d+|below\b|or below|°\s*or below/i.test(hay) || /below/i.test(market.yesSubTitle || ""));
+  // YES pays when it is warm / hot
+  const isWarmStrike =
+    (/temp|temperature|°/i.test(hay) || isMinTempMarket || isMaxTempMarket) &&
+    (/>\s*\d+|above\b|or above|°\s*or above/i.test(hay) || /above/i.test(market.yesSubTitle || ""));
+  // Narrow bands like "69-70°" / "-B69.5"
+  const isTempBucket =
+    (/temp|temperature|°/i.test(hay) || isMinTempMarket) &&
+    (/-B\d/i.test(market.ticker) || /\d+\s*[-–to]+\s*\d+\s*°/i.test(hay) || /to\s+\d+/i.test(market.yesSubTitle || ""));
+  const isTempHigh =
+    isMaxTempMarket ||
+    (/temp|temperature|°/i.test(hay) && /high|highest|maximum/i.test(hay) && !isMinTempMarket);
+  const isTempLow = isMinTempMarket || (/temp|temperature|°/i.test(hay) && /low|lowest|minimum/i.test(hay));
   const isRecession = /recession|nber/i.test(hay);
   const isUnempAbove =
     /unemployment|u-?3|jobless/i.test(hay) && /above|over|spike|max|high|rise/i.test(hay);
@@ -90,6 +117,20 @@ export function pickHedgeSide(
   if (hurtByCut && isCut) return "yes";
   if (hurtByCut && (isHike || isHold)) return "no";
   if (hurtByRain && isRainAbove) return "yes";
+  // Cold Weather risk (any business): pay when it is cold — not when the low sits in a mild band
+  if (hurtByCold) {
+    if (isColdStrike) return "yes"; // e.g. minimum <63° / 62° or below
+    if (isWarmStrike) return "no"; // e.g. minimum >70° — NO pays if cooler
+    if (isTempBucket) return "no"; // e.g. 69-70° band — NO pays if colder than that band
+    if (isTempHigh) return "no";
+    if (isTempLow) return "no"; // bare min-temp without a cold strike → don't default YES
+  }
+  // Hot Weather risk (any business): pay when it is hot
+  if (hurtByHeat) {
+    if (isWarmStrike || (isTempHigh && !isColdStrike)) return "yes";
+    if (isColdStrike) return "no";
+    if (isTempBucket) return "no"; // NO on a cool band ≈ warmer / not that cool
+  }
   // Consumer slowdown: pay on recession / higher unemployment / weak retail; NO on strong GDP
   if (hurtByDemand && (isRecession || isUnempAbove || isRetailWeak)) return "yes";
   if (hurtByDemand && isGdpGrowthAbove) return "no";
@@ -121,10 +162,10 @@ function heuristicRank(
     .toLowerCase();
   const wantHikeHedge =
     /hike|rates? go up|floating|interest rates? rise|mortgage|loan|fed rate/i.test(riskText);
-  const wantDemandHedge =
-    /fewer customers|recession|unemployment|consumer|retail sales|cyclical|discretionary|car wash|cafe|café|restaurant|salon|gym|retail|shop/i.test(
-      riskText,
-    );
+  const wantDemandHedge = /recession|fewer customers|unemployment|economic slowdown|demand/i.test(riskText);
+  const wantColdHedge = /cold weather|temperatures stay cold|low temp|below 50/i.test(riskText);
+  const wantHeatHedge = /hot weather|extreme heat|temperatures stay hot|heat wave/i.test(riskText);
+  const wantRainHedge = /heavy rain|inclement|\brain\b|precip/i.test(riskText);
 
   const horizonMonths = parseHorizonMonths(context?.horizon);
   const severityByRisk = new Map(
@@ -153,31 +194,59 @@ function heuristicRank(
     const sideAsk = side === "yes" ? c.yesAsk : c.noAsk;
     boost += midStrikeScore(sideAsk);
     if (/austin|texas/.test(loc) && /austin|texas|hurcoasttex|dallas|houston|rainaus|raindal|rainhou/.test(hay)) boost += 0.25;
-    if (/heat|outdoor|temp|venue|wedding/.test(loc) && (/>\s*\d+|above|high temp|heat|maximum temperature/.test(hay))) {
+    if (/heat|outdoor|temp|venue|wedding/.test(loc) && wantHeatHedge && (/>\s*\d+|above|high temp|heat|maximum temperature/.test(hay))) {
       boost += 0.25;
     }
-    if (/cold|below|ice cream|50|70/.test(loc) && /low|cold|below|minimum temperature|<\s*\d+/.test(hay)) {
-      boost += 0.3;
+    if (wantRainHedge && /\brain\b|precip|inches|kxrain/.test(hay)) {
+      boost += 0.55;
     }
-    if (/\brain\b|precip|car wash/.test(loc) && /\brain\b|precip|inches|kxrain/.test(hay)) {
-      boost += 0.5;
+    if (wantRainHedge && /temp|temperature|highny|lowtnyc/.test(hay) && !(/\brain\b|precip|kxrain/.test(hay))) {
+      boost -= 0.5;
     }
-    if (/\brain\b|precip|car wash/.test(loc) && /temp|temperature|highny|lowtnyc/.test(hay) && !(/\brain\b|precip|kxrain/.test(hay))) {
-      boost -= 0.4;
+    // Rain risk label on a temperature market — never a valid hedge
+    if (/heavy rain|inclement|\brain\b/i.test(c.matchedRisk || "") && classifyMarket(c.title, c.ticker).isTemp) {
+      boost -= 1.5;
     }
-    if (wantHikeHedge || /\brain\b|car wash/.test(riskText)) {
+    if (
+      !marketMatchesRisk({
+        marketTitle: c.title,
+        marketTicker: c.ticker,
+        matchedRisk: c.matchedRisk || "",
+      })
+    ) {
+      boost -= 2;
+    }
+    // Don't use temperature as a filler for rates / rain-only lists unless weather risks asked for it
+    if ((wantHikeHedge || wantRainHedge) && !wantColdHedge && !wantHeatHedge) {
       if (/temp|temperature|highny|lowtnyc|hightatl|minimum temperature|maximum temperature/.test(hay) && !(/\brain\b|precip|kxrain/.test(hay))) {
         boost -= 0.85;
       }
     }
-    // Car washes do better when it's hot — never prefer mild/low-temp bands as hedges
-    if (/car wash|auto detail|detailing/.test(riskText)) {
-      if (/low|minimum|below|lowtnyc|<\s*\d+/.test(hay) && /temp|temperature/.test(hay)) {
-        boost -= 1.0;
+    // Food / dairy / coffee / energy costs ≠ temperature
+    if (/food|dairy|milk|grocery|coffee bean|costs? rise|energy|natural gas|fuel/i.test(c.matchedRisk || "") && /temp|temperature|°/.test(hay)) {
+      boost -= 1.2;
+    }
+    // Cold Weather risk (any business): prefer true cold strikes; mild bands only with NO
+    if (wantColdHedge) {
+      const coldYes = /<\s*\d+|below\b|or below/i.test(hay);
+      const warmYes = />\s*\d+|above\b|or above/i.test(hay);
+      const bucket = /-B\d/i.test(c.ticker) || /\d+\s*[-–to]+\s*\d+\s*°/i.test(hay);
+      if (coldYes && /temp|temperature|lowt|minimum/.test(hay)) boost += 1.05;
+      if (warmYes && /temp|temperature|lowt|minimum|high/.test(hay)) boost += 0.35;
+      if (bucket && /temp|temperature|minimum/.test(hay)) boost += 0.15;
+      if (/high|highest|maximum|highny|hightatl|highaus|highmia|highchi/.test(hay) && /temp|temperature/.test(hay) && !/minimum|lowt/.test(hay)) {
+        boost -= 1.15;
       }
-      // Temperature is not an energy/cost hedge
-      if (/energy|electric|utility|power|natural gas/.test(c.matchedRisk || "") && /temp|temperature/.test(hay)) {
-        boost -= 1.1;
+      if (bucket && !coldYes && side === "yes") boost -= 0.9;
+      if (/cold weather/i.test(c.matchedRisk || "") && /temp|temperature|climate|weather|lowt/.test(hay)) {
+        boost += 0.2;
+      }
+    }
+    // Hot Weather risk (any business): prefer high / above strikes
+    if (wantHeatHedge) {
+      if (/>\s*\d+|above\b|or above|high|highest|maximum/i.test(hay) && /temp|temperature/.test(hay)) boost += 0.85;
+      if (/<\s*\d+|below\b|or below|low|lowest|minimum/i.test(hay) && /temp|temperature/.test(hay) && !/high|maximum/.test(hay)) {
+        boost -= 0.7;
       }
     }
     if (/los angeles|california/.test(loc) && /los angeles|california|lax|la\b/.test(hay)) {
@@ -215,9 +284,6 @@ function heuristicRank(
     ) {
       boost += 0.5;
     }
-    if (/\brain\b|precip|inclement|car wash|coffee|cafe|café|restaurant/.test(riskText) && /\brain\b|precip|inches|kxrain/.test(hay)) {
-      boost += 0.45;
-    }
     // Consumer / cyclical SMBs — prefer recession & unemployment over Fed fillers
     if (wantDemandHedge) {
       if (/recession|nber|kxrecss|unemployment|u-?3|kxu3|jobless/i.test(hay)) boost += 0.65;
@@ -254,6 +320,15 @@ function heuristicRank(
   const riskCount = new Map<string, number>();
 
   for (const row of scored) {
+    if (
+      !marketMatchesRisk({
+        marketTitle: row.c.title,
+        marketTicker: row.c.ticker,
+        matchedRisk: row.c.matchedRisk || "",
+      })
+    ) {
+      continue;
+    }
     const series = row.c.seriesTicker || row.c.eventTicker.split("-")[0] || row.c.ticker;
     const sCount = seriesCount.get(series) || 0;
     const rCount = riskCount.get(row.c.matchedRisk) || 0;
@@ -374,8 +449,12 @@ Rules:
 - STRONGLY prefer short-dated contracts: daysUntilClose should be within the user's horizon when possible (at most ~2× the horizon).
 - Do NOT pick multi-year markets (e.g. close in 2028–2035) when any candidate closes within ~${horizonDays ? Math.round(horizonDays * 2) : 180} days for the same risk.
 - Prefer liquid markets (higher volume / open interest) among similarly timed contracts.
-- For rain / precipitation risk, only pick markets about rain/precipitation/inches of rain — never temperature as a rain proxy.
-- For car washes: prefer rain, recession/unemployment, energy/natgas, and rates — never mild low-temperature markets (car washes do better when it is hot). Never use temperature as an energy-cost hedge.
+- Weather risks apply to ANY business where weather matters (not just ice cream or car wash):
+  * Cold Weather → prefer markets where YES means cold (minimum temp below X / "or below"). For mild bands like 69-70° or "above 70°", buy NO so the hedge pays when it is colder than that.
+  * Hot Weather → prefer high / above temperature markets (buy YES when hot).
+  * Heavy Rain → rain / inches markets only — never temperature as a rain proxy.
+- Never assign a temperature market to Food Costs, Energy, or Interest Rates — temp only covers Cold/Hot/Bad Weather risks.
+- matchedRisk must fit the market type (temp→Cold/Hot Weather, rain→Heavy Rain, unemployment→Recession, etc.).
 - For coffee / cafe / restaurant / SMB foot-traffic businesses: prefer rain, coffee, energy/natgas, fuel, food — NEVER pick Fed or election markets unless a risk is explicitly about interest rates or politics.
 - Never pick unrelated elections or geopolitics (e.g. Ukraine elections) unless a risk is explicitly political.
 - Never pick Fed / EFFR / FOMC markets for coffee, food, energy, or weather risks.
@@ -432,6 +511,16 @@ Return STRICT JSON:
       .filter((h) => {
         const market = byTicker.get(h.ticker);
         return market ? !shouldSkipMarket(market) : false;
+      })
+      .filter((h) => {
+        const market = byTicker.get(h.ticker);
+        if (!market) return false;
+        const matchedRisk = h.matchedRisk || market.matchedRisk || "";
+        return marketMatchesRisk({
+          marketTitle: market.title,
+          marketTicker: market.ticker,
+          matchedRisk,
+        });
       })
       .map((h) => {
         const market = byTicker.get(h.ticker);

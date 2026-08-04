@@ -19,6 +19,7 @@ import {
   buildPaysWhenLine,
   buildWhyHedge,
   describeHorizonFit,
+  marketMatchesRisk,
   midStrikeScore,
   resolveMatchedRisk,
   type HorizonFit,
@@ -197,6 +198,20 @@ export async function runHedgePipeline(
     if (!market) continue;
     if (shouldSkipMarket(market)) continue;
 
+    const title = shortenDisplayTitle(market.title, market.yesSubTitle);
+    const retrievalRisk =
+      ("matchedRisk" in market ? market.matchedRisk : undefined) || hedge.matchedRisk;
+    if (
+      retrievalRisk &&
+      !marketMatchesRisk({
+        marketTitle: title,
+        marketTicker: market.ticker,
+        matchedRisk: retrievalRisk,
+      })
+    ) {
+      continue;
+    }
+
     const live = liveQuotes.get(hedge.ticker);
     // Skip markets that closed or failed to quote since the last index sync
     if (live && !/^(open|active)$/i.test(live.status)) continue;
@@ -219,12 +234,22 @@ export async function runHedgePipeline(
     const openInterest = live?.openInterest ?? market.openInterest;
     const closeTime = live?.closeTime ?? market.closeTime;
 
-    const title = shortenDisplayTitle(market.title, market.yesSubTitle);
     const matchedRisk = resolveMatchedRisk({
       fromRanker: hedge.matchedRisk,
       fromRetrieval: "matchedRisk" in market ? market.matchedRisk : undefined,
       riskNames: risks.risks.map((r) => r.name),
+      marketTitle: title,
+      marketTicker: market.ticker,
     });
+    if (
+      !marketMatchesRisk({
+        marketTitle: title,
+        marketTicker: market.ticker,
+        matchedRisk,
+      })
+    ) {
+      continue;
+    }
     const paysWhen = buildPaysWhenLine({
       side: hedge.side,
       title,

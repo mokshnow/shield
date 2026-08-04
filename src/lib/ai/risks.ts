@@ -162,19 +162,117 @@ export function simplifyRiskName(name: string, location?: string): string {
   return titleCaseRisk(n);
 }
 
+/** How recession / demand risks show up for this business. */
+type DemandProfile = "consumer" | "trucking" | "carWash" | "construction" | "generic";
+
+function demandProfile(business: string, location?: string): DemandProfile {
+  const text = `${business} ${location || ""}`.toLowerCase();
+  if (/truck|fleet|freight|logistics|hauling|courier|delivery fleet/.test(text)) {
+    return "trucking";
+  }
+  if (/car wash|auto detail|detailing/.test(text)) return "carWash";
+  if (/construction|contractor|roofing|landscap|lawn care|plumb|hvac install/.test(text)) {
+    return "construction";
+  }
+  if (isConsumerCyclicalBusiness(business, location)) return "consumer";
+  return "generic";
+}
+
+const GENERIC_CANNED_DESCRIPTIONS = new Set([
+  "rain and snow lead to fewer customers.",
+  "bad weather leads to fewer customers.",
+  "cold days mean fewer customers.",
+  "the colder it gets, the fewer customers show up.",
+  "extreme heat leads to fewer customers.",
+  "extreme heat changes who shows up.",
+  "economic slowdown leads to lower demand.",
+  "floating mortgage or loan payments go up.",
+  "higher power and gas bills cut into profit.",
+  "fuel costs go up.",
+  "higher bean costs squeeze margins.",
+  "food and supply costs go up.",
+  "currency moves change what you pay or earn.",
+]);
+
+function isGenericCannedDescription(description: string): boolean {
+  return GENERIC_CANNED_DESCRIPTIONS.has(description.toLowerCase().replace(/\s+/g, " ").trim());
+}
+
+function descriptionMismatchesBusiness(description: string, business: string): boolean {
+  const d = description.toLowerCase();
+  const profile = demandProfile(business);
+  if (profile === "trucking" && /fewer customers|foot traffic|walk-?in/.test(d)) return true;
+  if (profile === "trucking" && /lower demand/.test(d) && !/freight|shipping|haul/.test(d)) {
+    return true;
+  }
+  if (profile === "carWash" && /fewer customers/.test(d)) return true;
+  if (profile === "construction" && /fewer customers/.test(d)) return true;
+  return false;
+}
+
 /**
- * Plain shop-owner line for common risk names — works for ANY business.
+ * Plain shop-owner line for common risk names — tailored to THIS business.
  * Owners are not quants; keep cause → effect in everyday words.
  */
-function defaultDescriptionForRisk(name: string): string | null {
+function defaultDescriptionForRisk(name: string, business?: string, location?: string): string | null {
   const n = name.toLowerCase();
+  const profile = demandProfile(business || "", location);
+
   if (/rain|snow|inclement|bad weather|precip/.test(n)) {
-    return "Rain and snow lead to fewer customers.";
+    switch (profile) {
+      case "trucking":
+        return "Rain and snow slow routes and cut shipping volume.";
+      case "carWash":
+        return "Rain and snow mean fewer washes.";
+      case "construction":
+        return "Rain and snow delay jobs and slow work.";
+      case "consumer":
+        return "Rain and snow lead to fewer customers.";
+      default:
+        return "Rain and snow disrupt day-to-day operations.";
+    }
   }
-  if (/cold weather/.test(n)) return "Cold days mean fewer customers.";
-  if (/hot weather|heat/.test(n)) return "Hot days mean fewer customers.";
+  if (/cold weather/.test(n)) {
+    switch (profile) {
+      case "trucking":
+        return "Cold weather slows routes and cuts freight volume.";
+      case "carWash":
+        return "Cold days mean fewer washes.";
+      case "construction":
+        return "Cold weather slows outdoor work.";
+      case "consumer":
+        return "Cold days mean fewer customers.";
+      default:
+        return "Cold weather disrupts operations.";
+    }
+  }
+  if (/hot weather|heat/.test(n)) {
+    switch (profile) {
+      case "trucking":
+        return "Extreme heat slows drivers and cuts freight volume.";
+      case "carWash":
+        return "Extreme heat leads to fewer washes.";
+      case "construction":
+        return "Extreme heat slows outdoor work.";
+      case "consumer":
+        return "Extreme heat leads to fewer customers.";
+      default:
+        return "Extreme heat disrupts operations.";
+    }
+  }
   if (/recession|fewer customers|unemployment|demand/.test(n)) {
-    return "Economic slowdown leads to lower demand.";
+    switch (profile) {
+      case "trucking":
+        return "Economic slowdown means less freight to haul.";
+      case "carWash":
+        return "Economic slowdown means fewer car washes.";
+      case "construction":
+        return "Economic slowdown means fewer jobs.";
+      case "consumer":
+        return "Economic slowdown leads to fewer customers.";
+      default:
+        return "Economic slowdown leads to lower demand.";
+    }
   }
   if (/interest|rate|loan|mortgage|fed rate/.test(n)) {
     return "Floating mortgage or loan payments go up.";
@@ -184,7 +282,11 @@ function defaultDescriptionForRisk(name: string): string | null {
   }
   if (/coffee/.test(n)) return "Higher bean costs squeeze margins.";
   if (/food|dairy/.test(n)) return "Food and supply costs go up.";
-  if (/fuel|diesel|gas prices|oil/.test(n)) return "Fuel costs go up.";
+  if (/fuel|diesel|gas prices|oil/.test(n)) {
+    return profile === "trucking"
+      ? "Higher fuel costs squeeze freight margins."
+      : "Fuel costs go up.";
+  }
   if (/euro|yen|pound|dollar|currency|fx/.test(n)) {
     return "Currency moves change what you pay or earn.";
   }
@@ -201,16 +303,25 @@ function looksTooAi(description: string): boolean {
 
 function simplifyRiskDescription(
   description: string,
-  context?: { name?: string; business?: string },
+  context?: { name?: string; business?: string; location?: string },
 ): string {
   let d = description.replace(/\s+/g, " ").trim();
   const sentence = d.split(/(?<=[.!?])\s+/)[0] || d;
   d = sentence.replace(/\s+/g, " ").trim();
 
   const name = context?.name || "";
-  const canned = defaultDescriptionForRisk(name);
-  // Known risk types always get the same plain line — any business, any owner
-  if (canned) return canned;
+  const business = context?.business || "";
+  const location = context?.location;
+  const fallback = defaultDescriptionForRisk(name, business, location);
+
+  const shouldReplace =
+    !d ||
+    isGenericCannedDescription(d) ||
+    descriptionMismatchesBusiness(d, business) ||
+    looksTooAi(d);
+
+  if (fallback && shouldReplace) return fallback;
+  if (!d && fallback) return fallback;
 
   if (looksTooAi(d)) {
     // Unknown risk name but corporate tone — shorten to something readable
@@ -223,6 +334,7 @@ function simplifyRiskDescription(
       .replace(/\beat into(?:\s+your)?\s+cash flow\b/gi, "go up")
       .replace(/\s+/g, " ")
       .trim();
+    if (fallback && (isGenericCannedDescription(d) || !d)) return fallback;
   } else {
     d = d
       .replace(/\bdeters?\b/gi, "keeps away")
@@ -233,7 +345,7 @@ function simplifyRiskDescription(
   }
 
   if (d.length > 80) d = `${d.slice(0, 77).replace(/\s+\S*$/, "")}…`;
-  return d;
+  return d || fallback || d;
 }
 
 /** Retail / discretionary SMBs hurt when consumers pull back. */
@@ -268,7 +380,9 @@ function ensureConsumerDemandRisk(
     risks: [
       {
         name: "Recession",
-        description: "Economic slowdown leads to lower demand.",
+        description:
+          defaultDescriptionForRisk("Recession", business, location) ||
+          "Economic slowdown leads to lower demand.",
         hurtIf: "recession, rising unemployment, or weak consumer spending",
         searchQuery: DEMAND_SEARCH_QUERY,
         severity: "high" as const,
@@ -303,6 +417,7 @@ function normalizeRiskExtraction(
       description: simplifyRiskDescription(r.description, {
         name: r.name,
         business: business || data.businessSummary,
+        location,
       }),
     })),
   };
@@ -320,6 +435,7 @@ function normalizeRiskExtraction(
         description: simplifyRiskDescription(r.description, {
           name: r.name,
           business: biz,
+          location,
         }),
       })),
     ),
@@ -339,27 +455,49 @@ function heuristicRisks(input: {
     )
   ) {
     const loc = input.location || "";
-    const coldSensitive = /ice cream|gelato|soft serve|outdoor|patio|beach|pool/.test(text);
-    const rainSensitive = /rain|car wash|precip|coffee|cafe|café|restaurant|laundry/.test(text);
+    const coldSensitive = /ice cream|gelato|soft serve|outdoor|patio|beach|pool|scoop|parlor/.test(text);
+    const heatSensitive = /outdoor|venue|wedding|farm|agricultur|construction|heat|patio|pool|beach/.test(text);
+    const rainSensitive =
+      /rain|truck|fleet|freight|logistics|car wash|precip|coffee|cafe|café|restaurant|laundry|salon|gym|retail|hotel|tourism|venue|wedding|outdoor/.test(
+        text,
+      );
     if (coldSensitive) {
+      const { hub } = resolveWeatherHub(input.location, input.business);
+      const tempKeys = hub.tempSeries.length
+        ? hub.tempSeries.join(" ")
+        : "KXLOWTNYC LOWLAX low temperature";
       risks.push({
         name: "Cold Weather",
-        description: "People buy less when it's cold.",
-        hurtIf: "temperatures stay cold",
-        searchQuery: `low temperature cold weather below 50 ${loc} NYC New York temperature`,
+        description:
+          defaultDescriptionForRisk("Cold Weather", input.business, input.location) ||
+          "Cold weather disrupts operations.",
+        hurtIf: "temperatures stay cold or drop",
+        searchQuery: `low temperature minimum cold below under <55 <60 or below KXLOWTNYC LOWLAX ${tempKeys} ${hub.cityLabel} ${loc}`,
         severity: "high",
       });
     }
-    if (rainSensitive || !coldSensitive) {
+    if (heatSensitive && !coldSensitive) {
+      const { hub } = resolveWeatherHub(input.location, input.business);
+      const tempKeys = hub.tempSeries.length
+        ? hub.tempSeries.join(" ")
+        : "KXHIGHNY high temperature";
       risks.push({
-        name: coldSensitive
-          ? "Heavy Rain"
-          : rainSensitive
-            ? "Heavy Rain & Inclement Weather"
-            : "Bad Weather",
-        description: coldSensitive
-          ? "Cold days mean fewer customers."
-          : "Rain and snow lead to fewer customers.",
+        name: "Hot Weather",
+        description:
+          defaultDescriptionForRisk("Hot Weather", input.business, input.location) ||
+          "Extreme heat disrupts operations.",
+        hurtIf: "temperatures stay hot or rise",
+        searchQuery: `high temperature heat maximum above over KXHIGHNY ${tempKeys} ${hub.cityLabel} ${loc}`,
+        severity: "high",
+      });
+    }
+    if (rainSensitive || (!coldSensitive && !heatSensitive)) {
+      const rainName = rainSensitive ? "Heavy Rain" : "Bad Weather";
+      risks.push({
+        name: rainName,
+        description:
+          defaultDescriptionForRisk(rainName, input.business, input.location) ||
+          "Bad weather disrupts operations.",
         hurtIf: "heavy rain or bad weather",
         searchQuery: rainSensitive
           ? (() => {
@@ -408,7 +546,9 @@ function heuristicRisks(input: {
   if (risks.length === 0 || isConsumerCyclicalBusiness(input.business, input.location)) {
     risks.push({
       name: "Recession",
-      description: "Economic slowdown leads to lower demand.",
+      description:
+        defaultDescriptionForRisk("Recession", input.business, input.location) ||
+        "Economic slowdown leads to lower demand.",
       hurtIf: "recession, rising unemployment, or weak consumer spending",
       searchQuery: DEMAND_SEARCH_QUERY,
       severity: "high",
@@ -511,7 +651,9 @@ function heuristicRisks(input: {
   if (risks.length === 0) {
     risks.push({
       name: "Recession",
-      description: "Economic slowdown leads to lower demand.",
+      description:
+        defaultDescriptionForRisk("Recession", input.business, input.location) ||
+        "Economic slowdown leads to lower demand.",
       hurtIf: "recession, rising unemployment, or weak consumer spending",
       searchQuery: DEMAND_SEARCH_QUERY,
       severity: "high",
@@ -553,10 +695,11 @@ Scan every category below and INCLUDE each one that clearly applies (skip ones t
 7. Labor costs (if staffing is a big cost)
 8. Elections / policy — ONLY if the user clearly mentions politics, regulation, or elections
 
-For cafes, restaurants, car washes, ice cream, retail shops, salons, gyms, and similar consumer SMBs:
-- ALWAYS include "Recession" — these are cyclical; a weak economy, rising unemployment, or soft retail spending cuts visits.
-- Also prioritize rain/weather (when outdoor or wash/walk-in), key inputs, energy/utilities, and Interest Rates Rise (mortgage / floating loan) when relevant.
-- Do NOT invent election risks unless politics is mentioned. Fed markets belong only under an Interest Rates risk — never as a filler for coffee, rain, food, or demand.
+For cafes, restaurants, car washes, ice cream, retail shops, salons, gyms, outdoor venues, and similar businesses:
+- ALWAYS include "Recession" when demand is cyclical.
+- Include weather risks that fit THIS business (Cold Weather if cold cuts visits, Heavy Rain if rain cuts visits, Hot Weather if heat hurts). searchQuery must match the risk: Cold → low/min temp below-X markets; Rain → rain series; Hot → high temp.
+- Also prioritize key inputs, energy/utilities, and Interest Rates Rise when relevant.
+- Do NOT invent election risks unless politics is mentioned. Fed markets belong only under an Interest Rates risk.
 
 Return 3–6 major risks. List high-severity risks first, then medium, then low. Prefer complete coverage of the important exposures over a short partial list.
 Avoid sports/entertainment markets unless clearly relevant.
@@ -572,22 +715,26 @@ Risk "name" format (same simple shop-owner tone for every business):
 - Never put city/location in the name
 - Never use jargon: spike, surge, commodity, inflation, supply chain, FOMC, CPI, EFFR, volatility, appreciation
 
-"description" = one short plain sentence ANY shop owner would get (under ~12 words). Same simple tone for every business — cafe, trucking, salon, car wash, etc. No jargon. No corporate AI.
-Pattern: "{cause} → simple effect."
-GOOD (use this tone for every industry):
-- "Rain and snow lead to fewer customers."
-- "Economic slowdown leads to lower demand."
-- "Floating mortgage or loan payments go up."
+"description" = one short plain sentence THIS owner would get (under ~12 words). Tailor the effect to THIS business — how does this risk actually hurt them? No jargon. No corporate AI.
+Pattern: "{cause} → simple effect on THIS business."
+GOOD (business-specific):
+- Cafe: "Rain and snow lead to fewer customers."
+- Trucking: "Rain and snow slow routes and cut shipping volume."
+- Car wash: "Rain and snow mean fewer washes."
+- Cafe: "Economic slowdown leads to fewer customers."
+- Trucking: "Economic slowdown means less freight to haul."
+- Any SMB with debt: "Floating mortgage or loan payments go up."
 - "Higher power and gas bills cut into profit."
-- "Fuel costs go up."
-- "Higher bean costs squeeze margins."
+- Trucking: "Higher fuel costs squeeze freight margins."
+- Cafe: "Higher bean costs squeeze margins."
 BAD (never write like this):
+- Generic copy-paste that ignores the business (e.g. "fewer customers" for a trucking company)
 - "Rainy weather deters drivers from getting their cars washed."
 - "Higher loan payments eat into cash flow."
 - "Frequent precipitation negatively impacts foot traffic."
 - "Economic strain leads drivers to skip discretionary purchases."
 Avoid: deters, discretionary, operational, negatively impacts, foot traffic, eat into cash flow, precipitation.
-Prefer: fewer customers, lower demand, payments go up, bills go up, costs go up.
+Prefer plain cause → effect words: fewer customers/washes/jobs, less freight, payments go up, bills go up, costs go up.
 "hurtIf" = the concrete outcome that hurts them.
 "searchQuery" = keywords for short-dated Kalshi markets (horizon-aware). Rain → rain/rainfall plus the user's city series when known (Austin→KXRAINAUSM, LA→KXRAINLAXM, Chicago→KXRAINCHIM, Miami→KXRAINMIAM, Seattle→KXRAINSEA, Dallas→KXRAINDALM, Houston→KXRAINHOU, Denver→KXRAINDENM, SF→KXRAINSFOM, NYC→KXRAINNYCM) — never temperature as a rain proxy. Coffee → coffee KXCOFFEEMON. Energy → natural gas KXNATGASMON oil Brent WTI. Fuel → diesel gasoline. Food → dairy milk grocery (NOT CPI/Fed). Demand / Recession → recession KXRECSSNBER unemployment KXU3 GDP KXGDP retail sales KXRETAIL (NOT Fed rate cut). Interest Rates Rise → Fed decision/hike/EFFR/floating mortgage. Never put election/Ukraine in searchQuery unless the risk is political.
 
@@ -619,7 +766,7 @@ Dollars to protect: $${input.notional}`;
         {
           role: "system",
           content:
-            "For ANY business, return JSON with major hedgeable risks. Always use short plain shop-owner descriptions any owner would understand — never corporate or AI tone. For consumer SMBs always include Recession. Risk names like Energy Costs Rise, Heavy Rain, Recession.",
+            "For ANY business, return JSON with major hedgeable risks. Use short plain descriptions tailored to THIS business — how each risk actually hurts them. Never corporate or AI tone. For consumer SMBs always include Recession. Risk names like Energy Costs Rise, Heavy Rain, Recession.",
         },
         { role: "user", content: prompt },
       ],
