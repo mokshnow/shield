@@ -57,3 +57,16 @@ export function getEmbedModel(): string {
 export function getOpenAI(): OpenAI {
   return getLlmClient();
 }
+
+/** Parse LLM JSON — strips markdown fences some models wrap around json_object output. */
+export function parseLlmJsonContent(text: string): unknown {
+  let trimmed = text.trim();
+  const fenced = trimmed.match(/^```(?:json)?\s*\n?([\s\S]*?)\n?```$/i);
+  if (fenced) trimmed = fenced[1]!.trim();
+  const start = trimmed.indexOf("{");
+  const end = trimmed.lastIndexOf("}");
+  if (start >= 0 && end > start) {
+    trimmed = trimmed.slice(start, end + 1);
+  }
+  return JSON.parse(trimmed);
+}

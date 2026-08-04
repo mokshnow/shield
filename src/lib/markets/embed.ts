@@ -1,9 +1,13 @@
 import { getEmbedModel, getLlmClient } from "@/lib/ai/client";
 import {
+  hasInternationalExposure,
   isDemandMarket,
+  isForeignCountryMacroMarket,
   isFxMarket,
   isFuelMarket,
   isRatesMarket,
+  isUsDomesticContext,
+  isUsMacroMarket,
   marketMatchesRisk,
 } from "@/lib/hedge/explain";
 import { ensureMarketIndex, saveMarketIndex } from "./index";
@@ -327,6 +331,19 @@ function keywordScore(
   ) {
     score -= 0.65;
   }
+  // US domestic recession hedges — reject foreign GDP/macro, prefer US series
+  if (
+    /recession|unemployment|gdp|consumer|retail|fewer customers|demand/.test(query) &&
+    isUsDomesticContext(location) &&
+    !hasInternationalExposure(location, undefined, query)
+  ) {
+    if (isForeignCountryMacroMarket(market.title, market.ticker)) {
+      score -= 2.25;
+    }
+    if (isUsMacroMarket(market.title, market.ticker)) {
+      score += 0.45;
+    }
+  }
 
   score += horizonFitScore(market.closeTime, horizonMonths);
 
@@ -406,6 +423,8 @@ export async function retrieveMarketsForRisks(
           marketTitle: item.title,
           marketTicker: item.ticker,
           matchedRisk: item.matchedRisk,
+          location,
+          riskText: risk.query,
         })
       ) {
         continue;

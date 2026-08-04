@@ -75,6 +75,75 @@ export function isDemandMarket(title: string, ticker = ""): boolean {
   );
 }
 
+/** Foreign-country GDP/unemployment/recession — not a US SMB demand hedge. */
+const FOREIGN_MACRO_COUNTRY_RE =
+  /\b(brazil|brazilian|china|chinese|eurozone|euro area|european union|united kingdom|british|britain|\buk\b|japan|japanese|mexico|mexican|india|indian|canada|canadian|australia|australian|germany|german|france|french|south korea|korean|argentina|colombia|south africa|turkey|turkish|indonesia|saudi|global gdp|world gdp|imf global)\b/i;
+
+const US_MACRO_MARKET_RE =
+  /\b(us|u\.s\.|united states|american)\b.*(?:gdp|unemployment|recession|retail)|(?:gdp|unemployment|recession|retail).*\b(us|u\.s\.|united states|american)\b|nber recession|us gdp|us unemployment|us retail/i;
+
+const US_MACRO_TICKER_RE = /^KXGDP(?:US|$|-)|^KXU3|^KXRECSS|^KXNBER|^KXRETAIL/i;
+const FOREIGN_MACRO_TICKER_RE = /^KXGDP(?!US|$|-)[A-Z0-9]/;
+
+const US_LOCATION_RE =
+  /\b(us|u\.s\.|usa|united states|america|american|nyc|new york|manhattan|brooklyn|queens|bronx|staten|austin|texas|los angeles|\bla\b|lax|chicago|miami|florida|seattle|dallas|houston|denver|san francisco|bay area|new orleans|\bnola\b|atlanta|georgia|california|illinois|washington|colorado|ohio|pennsylvania|massachusetts|arizona|nevada|oregon|tennessee|north carolina|virginia|new jersey|connecticut|maryland|michigan|minnesota|wisconsin|missouri|indiana)\b/i;
+
+const FOREIGN_LOCATION_RE =
+  /\b(brazil|brazilian|china|chinese|mexico|mexican|uk|united kingdom|london|europe|eurozone|japan|tokyo|india|canada|toronto|vancouver|australia|sydney|germany|france|paris|korea|seoul|argentina|colombia|south africa|turkey|indonesia|saudi|dubai|singapore|hong kong|taiwan|vietnam|philippines|thailand|nigeria|egypt|israel|ireland|spain|italy|netherlands|sweden|norway|denmark|finland|poland|portugal|greece|austria|belgium|switzerland|new zealand)\b/i;
+
+export function isForeignCountryMacroMarket(title: string, ticker = ""): boolean {
+  const hay = marketHay(title, ticker);
+  if (!isDemandMarket(title, ticker)) return false;
+  const tickerUpper = ticker.trim().toUpperCase();
+  if (FOREIGN_MACRO_COUNTRY_RE.test(hay)) return true;
+  if (FOREIGN_MACRO_TICKER_RE.test(tickerUpper)) return true;
+  if (US_MACRO_MARKET_RE.test(hay) || US_MACRO_TICKER_RE.test(tickerUpper)) return false;
+  return false;
+}
+
+export function isUsMacroMarket(title: string, ticker = ""): boolean {
+  const hay = marketHay(title, ticker);
+  if (!isDemandMarket(title, ticker)) return false;
+  if (isForeignCountryMacroMarket(title, ticker)) return false;
+  const tickerUpper = ticker.trim().toUpperCase();
+  return US_MACRO_MARKET_RE.test(hay) || US_MACRO_TICKER_RE.test(tickerUpper);
+}
+
+/** True when the business operates in the US without explicit foreign location. */
+export function isUsDomesticContext(location?: string, business?: string): boolean {
+  const text = `${location || ""} ${business || ""}`.trim();
+  if (!text) return true;
+  if (US_LOCATION_RE.test(text)) return true;
+  if (FOREIGN_LOCATION_RE.test(text) && !US_LOCATION_RE.test(text)) return false;
+  return !FOREIGN_LOCATION_RE.test(text);
+}
+
+export function hasInternationalExposure(
+  location?: string,
+  business?: string,
+  riskText?: string,
+): boolean {
+  const blob = `${location || ""} ${business || ""} ${riskText || ""}`;
+  return /fx|forex|currency|exchange rate|euro|yen|peso|import|export|overseas|international|foreign|global|brazil|china|mexico|europe|\buk\b|canada|australia|asia|emerging market/i.test(
+    blob,
+  );
+}
+
+function demandMacroMatchesDomesticContext(input: {
+  marketTitle: string;
+  marketTicker: string;
+  matchedRisk: string;
+  location?: string;
+  business?: string;
+  riskText?: string;
+}): boolean {
+  if (!DEMAND_RISK.test(input.matchedRisk.trim())) return true;
+  if (!isDemandMarket(input.marketTitle, input.marketTicker)) return true;
+  if (hasInternationalExposure(input.location, input.business, input.riskText)) return true;
+  if (!isUsDomesticContext(input.location, input.business)) return true;
+  return !isForeignCountryMacroMarket(input.marketTitle, input.marketTicker);
+}
+
 export function isRatesMarket(title: string, ticker = ""): boolean {
   const hay = marketHay(title, ticker);
   const { isTemp, isRain } = classifyMarket(title, ticker);
@@ -154,6 +223,9 @@ export function marketMatchesRisk(input: {
   marketTitle: string;
   marketTicker: string;
   matchedRisk: string;
+  location?: string;
+  business?: string;
+  riskText?: string;
 }): boolean {
   const risk = input.matchedRisk.trim();
   if (!risk) return false;
@@ -162,6 +234,14 @@ export function marketMatchesRisk(input: {
   const ticker = input.marketTicker;
   const { isTemp, isRain, isLowTemp, isHighTemp } = classifyMarket(title, ticker);
   const riskLower = risk.toLowerCase();
+  const geoCtx = {
+    marketTitle: title,
+    marketTicker: ticker,
+    matchedRisk: risk,
+    location: input.location,
+    business: input.business,
+    riskText: input.riskText,
+  };
 
   // Temperature markets only cover weather risks — never recession, rates, fuel, etc.
   if (isTemp) {
@@ -180,7 +260,7 @@ export function marketMatchesRisk(input: {
 
   // Demand / macro risks require matching macro markets — never temp, rain, Fed, diesel, FX
   if (DEMAND_RISK.test(riskLower)) {
-    return isDemandMarket(title, ticker);
+    return isDemandMarket(title, ticker) && demandMacroMatchesDomesticContext(geoCtx);
   }
   if (RATES_RISK.test(riskLower)) {
     return isRatesMarket(title, ticker);
@@ -214,7 +294,7 @@ export function marketMatchesRisk(input: {
 
   // Bidirectional: classified markets reject mismatched risk families
   if (isDemandMarket(title, ticker)) {
-    return DEMAND_RISK.test(riskLower);
+    return DEMAND_RISK.test(riskLower) && demandMacroMatchesDomesticContext(geoCtx);
   }
   if (isRatesMarket(title, ticker)) {
     return RATES_RISK.test(riskLower);

@@ -205,6 +205,9 @@ export async function runHedgePipeline(
         marketTitle: title,
         marketTicker: market.ticker,
         matchedRisk: retrievalRisk,
+        location: input.location,
+        business: input.business,
+        riskText: risks.risks.map((r) => `${r.name} ${r.searchQuery}`).join(" "),
       })
     ) {
       continue;
@@ -245,6 +248,9 @@ export async function runHedgePipeline(
         marketTitle: title,
         marketTicker: market.ticker,
         matchedRisk,
+        location: input.location,
+        business: input.business,
+        riskText: risks.risks.map((r) => `${r.name} ${r.searchQuery}`).join(" "),
       })
     ) {
       continue;

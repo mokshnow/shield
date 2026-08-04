@@ -1,9 +1,13 @@
 import {
   classifyMarket,
+  hasInternationalExposure,
   isDemandMarket,
+  isForeignCountryMacroMarket,
   isFxMarket,
   isFuelMarket,
   isRatesMarket,
+  isUsDomesticContext,
+  isUsMacroMarket,
   marketMatchesRisk,
   midStrikeScore,
 } from "@/lib/hedge/explain";
@@ -295,6 +299,9 @@ export function scoreCandidate(
       marketTitle: c.title,
       marketTicker: c.ticker,
       matchedRisk: c.matchedRisk || "",
+      location: context?.location,
+      business: context?.business,
+      riskText: e.riskText,
     })
   ) {
     boost -= 2;
@@ -441,6 +448,13 @@ export function scoreCandidate(
     if (/\bgdp\b|kxgdp/i.test(hay) && !/kxfed|feddecision|federal funds/i.test(hay)) boost += 0.4;
     if (/retail sales|kxretail/i.test(hay)) boost += 0.45;
     if (
+      isUsDomesticContext(context?.location, context?.business) &&
+      !hasInternationalExposure(context?.location, context?.business, e.riskText)
+    ) {
+      if (isForeignCountryMacroMarket(c.title, c.ticker)) boost -= 2.25;
+      if (isUsMacroMarket(c.title, c.ticker)) boost += 0.4;
+    }
+    if (
       /temp|temperature|highny|lowtnyc|hightatl|minimum temperature|maximum temperature|°/.test(hay) &&
       !(/\brain\b|precip|kxrain/.test(hay))
     ) {
@@ -504,7 +518,9 @@ function rainLocationBoost(
 function pickScoredCandidates(
   scored: { c: RetrievedMarket; boost: number }[],
   max: number,
+  context?: RankContext,
 ): { c: RetrievedMarket; boost: number }[] {
+  const env = buildRankScoringEnv(context);
   const picked: typeof scored = [];
   const seriesCount = new Map<string, number>();
   const riskCount = new Map<string, number>();
@@ -515,6 +531,9 @@ function pickScoredCandidates(
         marketTitle: row.c.title,
         marketTicker: row.c.ticker,
         matchedRisk: row.c.matchedRisk || "",
+        location: context?.location,
+        business: context?.business,
+        riskText: env.riskText,
       })
     ) {
       continue;
@@ -580,7 +599,7 @@ function heuristicRank(candidates: RetrievedMarket[], max = 5, context?: RankCon
       ),
     );
 
-  const picked = pickScoredCandidates(scored, max);
+  const picked = pickScoredCandidates(scored, max, context);
   const hedges = picked.map((row, i) => toHeuristicRankedHedge(row.c, row.boost, i, context));
 
   return {
@@ -611,6 +630,9 @@ function hybridRankLlmPicks(
           marketTitle: market.title,
           marketTicker: market.ticker,
           matchedRisk,
+          location: context.location,
+          business: context.business,
+          riskText: env.riskText,
         })
       ) {
         return [];
@@ -807,6 +829,12 @@ Return STRICT JSON:
           marketTitle: market.title,
           marketTicker: market.ticker,
           matchedRisk,
+          location: input.location,
+          business: input.business || input.risks.businessSummary,
+          riskText: [
+            input.business || "",
+            ...(input.risks?.risks || []).flatMap((r) => [r.name, r.hurtIf, r.searchQuery]),
+          ].join(" "),
         });
       })
       .filter((h) => {

@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { buildWhyHedge } from "@/lib/hedge/explain";
 import type { Side } from "@/lib/hedge/size";
-import { getChatModel, getOpenAI, hasLlmKey } from "./client";
+import { getChatModel, getOpenAI, hasLlmKey, parseLlmJsonContent } from "./client";
 
 export type WhyHedgeInput = {
   ticker: string;
@@ -34,31 +34,49 @@ function stripBoilerplate(text: string): string {
 }
 
 function countSentences(text: string): number {
-  return text.split(/(?<=[.!?])\s+/).filter((s) => s.trim().length > 0).length;
+  const parts = text
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  if (parts.length > 0) return parts.length;
+  return text.trim().length >= 30 ? 1 : 0;
 }
 
-/** Reject wrong-side claims and template-y one-liners. */
-function validateWhyHedge(text: string, input: WhyHedgeInput): string | null {
+function hasWrongSideClaim(text: string, side: Side): boolean {
+  const sideUpper = side.toUpperCase();
+  const opposite = side === "yes" ? "NO" : "YES";
+  if (new RegExp(`\\b(?:buy(?:ing)?|take|taking)\\s+${opposite}\\b`, "i").test(text)) {
+    return true;
+  }
+  return (
+    new RegExp(`\\b${opposite}\\s+pays\\b`, "i").test(text) &&
+    !new RegExp(`\\b${sideUpper}\\s+pays\\b`, "i").test(text)
+  );
+}
+
+/** Reject wrong-side claims and exact compositional fallback clones. */
+function validateWhyHedge(text: string, input: WhyHedgeInput, relaxed = false): string | null {
   let t = stripBoilerplate(text);
   if (!t) return null;
 
   const len = t.length;
-  if (len < 40 || len > 450) return null;
+  const minLen = relaxed ? 25 : 30;
+  const maxLen = relaxed ? 600 : 550;
+  if (len < minLen || len > maxLen) return null;
 
   const sentences = countSentences(t);
-  if (sentences < 2 || sentences > 4) return null;
+  if (!relaxed && (sentences < 1 || sentences > 5)) return null;
+  if (relaxed && sentences < 1) return null;
 
-  const sideUpper = input.side.toUpperCase();
-  const opposite = input.side === "yes" ? "NO" : "YES";
-  if (new RegExp(`\\b(?:buy(?:ing)?|take|taking)\\s+${opposite}\\b`, "i").test(t)) {
+  if (hasWrongSideClaim(t, input.side)) return null;
+
+  // Exact compositional clone from buildWhyHedge — not polished Gemini copy
+  if (
+    !relaxed &&
+    /^this contract pays if .+\. .+\. buying (?:YES|NO) pays when/i.test(t)
+  ) {
     return null;
   }
-  if (new RegExp(`\\b${opposite}\\s+pays\\b`, "i").test(t) && !new RegExp(`\\b${sideUpper}\\s+pays\\b`, "i").test(t)) {
-    return null;
-  }
-
-  // Blunt compositional template — prefer LLM to sound different
-  if (/^this contract pays if .+\. .+\. buying/i.test(t)) return null;
 
   if (!t.endsWith(".") && !t.endsWith("!") && !t.endsWith("?")) {
     t = `${t}.`;
@@ -92,7 +110,7 @@ function buildWhyHedgePrompt(business: string, items: WhyHedgeInput[]): string {
 
 Business: ${business}
 
-For EACH hedge below, write one "whyHedge" field: 2–4 sentences, 40–450 characters total.
+For EACH hedge below, write one "whyHedge" field: 2–4 sentences, 30–550 characters total.
 
 Tone — polished and specific, NOT a blunt template:
 - Connect the Kalshi outcome to how this business actually feels the risk (cash flow, routes, ticket volume, margins, foot traffic).
@@ -119,6 +137,27 @@ Hedges (write one explanation per ticker):
 ${JSON.stringify(payload, null, 2)}`;
 }
 
+async function requestWhyHedgeBatch(
+  client: ReturnType<typeof getOpenAI>,
+  business: string,
+  items: WhyHedgeInput[],
+  useJsonMode: boolean,
+) {
+  return client.chat.completions.create({
+    model: getChatModel(),
+    temperature: 0.45,
+    ...(useJsonMode ? { response_format: { type: "json_object" as const } } : {}),
+    messages: [
+      {
+        role: "system",
+        content:
+          "You write concise, polished hedge explanations for small-business owners. JSON only. Each whyHedge is 2–4 sentences, accurate to side and paysWhen, varied prose — never a repetitive template.",
+      },
+      { role: "user", content: buildWhyHedgePrompt(business, items) },
+    ],
+  });
+}
+
 /**
  * Batch-generate polished whyHedge copy via Gemini.
  * Falls back to compositional buildWhyHedge per ticker on missing key, LLM error, or validation failure.
@@ -139,35 +178,66 @@ export async function generateWhyHedges(
 
   try {
     const client = getOpenAI();
-    const response = await client.chat.completions.create({
-      model: getChatModel(),
-      temperature: 0.45,
-      response_format: { type: "json_object" },
-      messages: [
-        {
-          role: "system",
-          content:
-            "You write concise, polished hedge explanations for small-business owners. JSON only. Each whyHedge is 2–4 sentences, accurate to side and paysWhen, varied prose — never a repetitive template.",
-        },
-        { role: "user", content: buildWhyHedgePrompt(business, items) },
-      ],
-    });
+    let response;
+    try {
+      response = await requestWhyHedgeBatch(client, business, items, true);
+    } catch {
+      response = await requestWhyHedgeBatch(client, business, items, false);
+    }
 
     const text = response.choices[0]?.message?.content || "{}";
-    const parsed = WhyHedgeBatchSchema.safeParse(JSON.parse(text));
-    if (!parsed.success) return result;
+    let parsedJson: unknown;
+    try {
+      parsedJson = parseLlmJsonContent(text);
+    } catch (parseErr) {
+      console.warn("[whyHedge] Failed to parse LLM JSON; using compositional fallback.", {
+        preview: text.slice(0, 200),
+        error: parseErr instanceof Error ? parseErr.message : String(parseErr),
+      });
+      return result;
+    }
+
+    const parsed = WhyHedgeBatchSchema.safeParse(parsedJson);
+    if (!parsed.success) {
+      console.warn("[whyHedge] LLM JSON failed schema validation; using compositional fallback.", {
+        issues: parsed.error.issues.slice(0, 3),
+      });
+      return result;
+    }
 
     const byTicker = new Map(items.map((i) => [i.ticker, i]));
+    let llmAccepted = 0;
+    const rejectionReasons: string[] = [];
+
     for (const row of parsed.data.explanations) {
       const input = byTicker.get(row.ticker);
       if (!input) continue;
-      const validated = validateWhyHedge(row.whyHedge, input);
+      const validated =
+        validateWhyHedge(row.whyHedge, input) ||
+        validateWhyHedge(row.whyHedge, input, true);
       if (validated) {
         result.set(row.ticker, validated);
+        llmAccepted++;
+      } else {
+        rejectionReasons.push(row.ticker);
       }
     }
-  } catch {
-    // Keep compositional fallbacks already in result
+
+    if (llmAccepted === 0 && items.length > 0) {
+      console.warn("[whyHedge] All LLM explanations failed validation; compositional fallback in use.", {
+        tickers: items.map((i) => i.ticker),
+        rejected: rejectionReasons,
+        rawExplanations: parsed.data.explanations.map((e) => ({
+          ticker: e.ticker,
+          length: e.whyHedge.length,
+          preview: e.whyHedge.slice(0, 120),
+        })),
+      });
+    }
+  } catch (err) {
+    console.warn("[whyHedge] LLM request failed; using compositional fallback.", {
+      error: err instanceof Error ? err.message : String(err),
+    });
   }
 
   return result;
