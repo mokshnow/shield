@@ -12,7 +12,7 @@ import {
   shouldSkipMarket,
 } from "@/lib/markets/filters";
 import { ensureMarketIndex } from "@/lib/markets/index";
-import { resolveWeatherHub, weatherProxyNote } from "@/lib/markets/locations";
+import { resolveWeatherHub, shouldExcludeWrongCityWeatherMarket, weatherProxyNote } from "@/lib/markets/locations";
 import type { IndexedMarket } from "@/lib/markets/types";
 import {
   buildHedgeSummary,
@@ -131,9 +131,16 @@ export async function runHedgePipeline(
     horizon: input.horizon,
     location: input.location,
     business: input.business,
+    availableMarkets: index.markets,
   });
 
-  const weather = resolveWeatherHub(input.location, input.business);
+  const weather = resolveWeatherHub(input.location, input.business, index.markets);
+  const weatherFilterCtx = {
+    hub: weather.hub,
+    matched: weather.matched,
+    isProxy: weather.isProxy,
+    availableMarkets: index.markets,
+  };
 
   const byTicker = new Map<string, IndexedMarket & { matchedRisk?: string }>();
   for (const c of candidates) {
@@ -186,6 +193,7 @@ export async function runHedgePipeline(
     const market = byTicker.get(hedge.ticker);
     if (!market) continue;
     if (shouldSkipMarket(market)) continue;
+    if (shouldExcludeWrongCityWeatherMarket(market, weatherFilterCtx)) continue;
 
     const title = shortenDisplayTitle(market.title, market.yesSubTitle);
     const retrievalRisk =
@@ -260,6 +268,7 @@ export async function runHedgePipeline(
       hub: weather.hub,
       matched: weather.matched,
       isProxy: weather.isProxy,
+      proxyFromHub: weather.proxyFromHub,
       location: input.location,
     });
 

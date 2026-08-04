@@ -7,7 +7,17 @@ import {
   horizonFitScore,
   parseHorizonMonths,
 } from "@/lib/markets/horizon";
-import { resolveWeatherHub, weatherLocationScore } from "@/lib/markets/locations";
+import {
+  filterWeatherByLocation,
+  hubHasRainSeries,
+  isRainMarket,
+  isWrongCityRainMarket,
+  marketMatchesHub,
+  resolveWeatherHub,
+  shouldExcludeWrongCityWeatherMarket,
+  type WeatherMarketRef,
+  weatherLocationScore,
+} from "@/lib/markets/locations";
 import { z } from "zod";
 import type { RetrievedMarket } from "@/lib/markets/embed";
 import type { RiskExtraction } from "./risks";
@@ -149,6 +159,7 @@ type RankContext = {
   business?: string;
   horizon?: string;
   risks?: RiskExtraction;
+  availableMarkets?: WeatherMarketRef[];
 };
 
 type RankScoringEnv = {
@@ -162,6 +173,7 @@ type RankScoringEnv = {
   horizonMonths: ReturnType<typeof parseHorizonMonths>;
   severityByRisk: Map<string, string>;
   weather: ReturnType<typeof resolveWeatherHub>;
+  availableMarkets: WeatherMarketRef[];
 };
 
 function buildRankScoringEnv(context?: RankContext): RankScoringEnv {
@@ -172,6 +184,7 @@ function buildRankScoringEnv(context?: RankContext): RankScoringEnv {
   ]
     .join(" ")
     .toLowerCase();
+  const availableMarkets = context?.availableMarkets ?? [];
   return {
     loc,
     riskText,
@@ -185,8 +198,22 @@ function buildRankScoringEnv(context?: RankContext): RankScoringEnv {
     severityByRisk: new Map(
       (context?.risks?.risks || []).map((r) => [r.name.toLowerCase(), r.severity] as const),
     ),
-    weather: resolveWeatherHub(context?.location, context?.business),
+    weather: resolveWeatherHub(context?.location, context?.business, availableMarkets),
+    availableMarkets,
   };
+}
+
+function applyWeatherLocationFilter(
+  candidates: RetrievedMarket[],
+  env: RankScoringEnv,
+): RetrievedMarket[] {
+  if (!env.weather.matched && !env.weather.isProxy) return candidates;
+  return filterWeatherByLocation(candidates, {
+    hub: env.weather.hub,
+    matched: env.weather.matched,
+    isProxy: env.weather.isProxy,
+    availableMarkets: env.availableMarkets,
+  });
 }
 
 /** Heuristic boost score shared by pure heuristic rank and LLM hybrid re-rank. */
@@ -223,7 +250,21 @@ export function scoreCandidate(
     boost += 0.25;
   }
   if (e.wantRainHedge && /\brain\b|precip|inches|kxrain/.test(hay)) {
-    boost += 0.55;
+    const localRain = marketMatchesHub(c, e.weather.hub) && isRainMarket(c);
+    const wrongCityRain = isWrongCityRainMarket(c, e.weather.hub);
+    if (localRain) {
+      boost += 0.65;
+    } else if (
+      wrongCityRain &&
+      hubHasRainSeries(e.weather.hub) &&
+      (e.weather.matched || e.weather.isProxy)
+    ) {
+      boost -= 1.35;
+    } else if (!e.weather.matched && !e.weather.isProxy) {
+      boost += 0.55;
+    } else if (!hubHasRainSeries(e.weather.hub)) {
+      boost += 0.35;
+    }
   }
   if (e.wantRainHedge && /temp|temperature|highny|lowtnyc/.test(hay) && !(/\brain\b|precip|kxrain/.test(hay))) {
     boost -= 0.5;
@@ -354,14 +395,33 @@ function seriesKey(market: RetrievedMarket): string {
 }
 
 function compareBySeverityThenBoost(
-  a: { boost: number; matchedRisk?: string },
-  b: { boost: number; matchedRisk?: string },
+  a: { boost: number; matchedRisk?: string; locationBoost?: number },
+  b: { boost: number; matchedRisk?: string; locationBoost?: number },
   severityByRisk: Map<string, string>,
 ): number {
   const sevA = severityRankFromMap(a.matchedRisk, severityByRisk);
   const sevB = severityRankFromMap(b.matchedRisk, severityByRisk);
   if (sevA !== sevB) return sevA - sevB;
+  const locA = a.locationBoost ?? 0;
+  const locB = b.locationBoost ?? 0;
+  if (locA !== locB) return locB - locA;
   return b.boost - a.boost;
+}
+
+function rainLocationBoost(
+  market: RetrievedMarket,
+  env: RankScoringEnv,
+): number {
+  if (!isRainMarket(market)) return 0;
+  if (marketMatchesHub(market, env.weather.hub)) return 1;
+  if (
+    isWrongCityRainMarket(market, env.weather.hub) &&
+    hubHasRainSeries(env.weather.hub) &&
+    env.weather.matched
+  ) {
+    return -1;
+  }
+  return 0;
 }
 
 function pickScoredCandidates(
@@ -425,14 +485,20 @@ function toHeuristicRankedHedge(
 
 function heuristicRank(candidates: RetrievedMarket[], max = 5, context?: RankContext): RankResponse {
   const env = buildRankScoringEnv(context);
-  const scored = [...candidates]
+  const filtered = applyWeatherLocationFilter(candidates, env);
+  const scored = [...filtered]
     .filter((c) => c.title.length < 160)
     .filter((c) => !shouldSkipMarket(c))
-    .map((c) => ({ c, boost: scoreCandidate(c, context, env), matchedRisk: c.matchedRisk }))
+    .map((c) => ({
+      c,
+      boost: scoreCandidate(c, context, env),
+      matchedRisk: c.matchedRisk,
+      locationBoost: rainLocationBoost(c, env),
+    }))
     .sort((a, b) =>
       compareBySeverityThenBoost(
-        { boost: a.boost, matchedRisk: a.matchedRisk },
-        { boost: b.boost, matchedRisk: b.matchedRisk },
+        { boost: a.boost, matchedRisk: a.matchedRisk, locationBoost: a.locationBoost },
+        { boost: b.boost, matchedRisk: b.matchedRisk, locationBoost: b.locationBoost },
         env.severityByRisk,
       ),
     );
@@ -456,6 +522,7 @@ function hybridRankLlmPicks(
 ): RankedHedge[] {
   const byTicker = new Map(candidates.map((c) => [c.ticker, c]));
   const env = buildRankScoringEnv(context);
+  const filteredCandidates = applyWeatherLocationFilter(candidates, env);
 
   const scored = llmHedges
     .flatMap((h) => {
@@ -471,12 +538,18 @@ function hybridRankLlmPicks(
       ) {
         return [];
       }
-      return [{ hedge: h, market, boost: scoreCandidate(market, context, env), matchedRisk }];
+      return [{
+        hedge: h,
+        market,
+        boost: scoreCandidate(market, context, env),
+        matchedRisk,
+        locationBoost: rainLocationBoost(market, env),
+      }];
     })
     .sort((a, b) =>
       compareBySeverityThenBoost(
-        { boost: a.boost, matchedRisk: a.matchedRisk },
-        { boost: b.boost, matchedRisk: b.matchedRisk },
+        { boost: a.boost, matchedRisk: a.matchedRisk, locationBoost: a.locationBoost },
+        { boost: b.boost, matchedRisk: b.matchedRisk, locationBoost: b.locationBoost },
         env.severityByRisk,
       ),
     );
@@ -494,7 +567,7 @@ function hybridRankLlmPicks(
     if (picked.length >= max) return picked;
   }
 
-  for (const h of heuristicRank(candidates, max, context).hedges) {
+  for (const h of heuristicRank(filteredCandidates, max, context).hedges) {
     if (picked.length >= max) break;
     if (tickerSeen.has(h.ticker)) continue;
     const market = byTicker.get(h.ticker);
@@ -515,6 +588,7 @@ export async function rankHedges(input: {
   horizon?: string;
   location?: string;
   business?: string;
+  availableMarkets?: WeatherMarketRef[];
 }): Promise<RankResponse> {
   if (input.candidates.length === 0) {
     return {
@@ -523,13 +597,16 @@ export async function rankHedges(input: {
     };
   }
 
+  const rankContext: RankContext = {
+    location: input.location,
+    business: input.business || input.risks.businessSummary,
+    horizon: input.horizon,
+    risks: input.risks,
+    availableMarkets: input.availableMarkets,
+  };
+
   if (!hasLlmKey()) {
-    return heuristicRank(input.candidates, 5, {
-      location: input.location,
-      business: input.business || input.risks.businessSummary,
-      horizon: input.horizon,
-      risks: input.risks,
-    });
+    return heuristicRank(input.candidates, 5, rankContext);
   }
 
   const client = getOpenAI();
@@ -615,13 +692,7 @@ Return STRICT JSON:
   ]
 }`;
 
-  const fallback = () =>
-    heuristicRank(input.candidates, 5, {
-      location: input.location,
-      business: input.business || input.risks.businessSummary,
-      horizon: input.horizon,
-      risks: input.risks,
-    });
+  const fallback = () => heuristicRank(input.candidates, 5, rankContext);
 
   try {
     const response = await client.chat.completions.create({
@@ -661,6 +732,17 @@ Return STRICT JSON:
           matchedRisk,
         });
       })
+      .filter((h) => {
+        const market = byTicker.get(h.ticker);
+        if (!market) return false;
+        const env = buildRankScoringEnv(rankContext);
+        return !shouldExcludeWrongCityWeatherMarket(market, {
+          hub: env.weather.hub,
+          matched: env.weather.matched,
+          isProxy: env.weather.isProxy,
+          availableMarkets: env.availableMarkets,
+        });
+      })
       .map((h) => {
         const market = byTicker.get(h.ticker);
         if (!market) return h;
@@ -681,12 +763,6 @@ Return STRICT JSON:
         };
       });
 
-    const rankContext: RankContext = {
-      location: input.location,
-      business: input.business || input.risks.businessSummary,
-      horizon: input.horizon,
-      risks: input.risks,
-    };
     const hybrid = hybridRankLlmPicks(hedges, input.candidates, rankContext, 5);
 
     if (hybrid.length === 0) {

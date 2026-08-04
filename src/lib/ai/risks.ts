@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { getChatModel, getOpenAI, hasLlmKey } from "./client";
-import { resolveWeatherHub } from "@/lib/markets/locations";
+import { hubHasRainSeries, resolveWeatherHub } from "@/lib/markets/locations";
 
 export const RiskFactorSchema = z.object({
   name: z.string(),
@@ -748,6 +748,27 @@ function ensureLobExposureRisks(
   return mergeInjectedRisks(data, injections);
 }
 
+function ensureLocationRainSearchQuery(
+  risks: RiskFactor[],
+  business: string,
+  location?: string,
+): RiskFactor[] {
+  const { hub, matched } = resolveWeatherHub(location, business);
+  if (!matched || !hubHasRainSeries(hub)) return risks;
+
+  return risks.map((r) => {
+    if (!/heavy rain|bad weather|rainfall|inclement/i.test(r.name)) return r;
+    const hasLocalSeries = hub.rainSeries.some((s) =>
+      r.searchQuery.toUpperCase().includes(s),
+    );
+    if (hasLocalSeries) return r;
+    return {
+      ...r,
+      searchQuery: `${hub.rainKeywords} ${r.searchQuery}`.trim(),
+    };
+  });
+}
+
 function normalizeRiskExtraction(
   data: RiskExtraction,
   location?: string,
@@ -769,10 +790,11 @@ function normalizeRiskExtraction(
   const withDemand = ensureConsumerDemandRisk(normalized, biz, location);
   const withFood = ensureFoodServiceRisks(withDemand, biz, location);
   const withLob = ensureLobExposureRisks(withFood, biz, location);
+  const withRainQuery = ensureLocationRainSearchQuery(withLob.risks, biz, location);
   return {
     ...withLob,
     risks: sortRisksBySeverity(
-      withLob.risks.map((r) => ({
+      withRainQuery.map((r) => ({
         ...r,
         description: simplifyRiskDescription(r.description, {
           name: r.name,

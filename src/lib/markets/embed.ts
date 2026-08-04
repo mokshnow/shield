@@ -1,7 +1,15 @@
 import { getEmbedModel, getLlmClient } from "@/lib/ai/client";
 import { ensureMarketIndex, saveMarketIndex } from "./index";
 import { shouldSkipMarket } from "./filters";
-import { resolveWeatherHub, weatherLocationScore } from "./locations";
+import {
+  filterWeatherByLocation,
+  hubHasRainSeries,
+  isRainMarket,
+  isWrongCityRainMarket,
+  marketMatchesHub,
+  resolveWeatherHub,
+  weatherLocationScore,
+} from "./locations";
 import {
   horizonFitScore,
   isWithinHorizonSlack,
@@ -100,8 +108,8 @@ function keywordScore(
   if (/austin|texas|tx\b/.test(query) && /austin|highaus|texas|rainaus/.test(hay)) {
     score += 0.2;
   }
-  if (/nyc|new york|manhattan/.test(query) && /nyc|new york|kxhighny|kxlowtnyc|kxrainnyc/.test(hay)) {
-    score += 0.2;
+  if (/nyc|new york|manhattan/.test(query) && /nyc|new york|kxhighny|kxlowtnyc|kxrainnyc|kxrainnycm/.test(hay)) {
+    score += 0.35;
   }
   if (/los angeles|california|socal|\bla\b/.test(query) && /los angeles|california|lax|rainlax|la\b|socal/.test(hay)) {
     score += 0.2;
@@ -119,7 +127,17 @@ function keywordScore(
     score += 0.25;
   }
   if (/\brain\b|precip|rainfall|inches/.test(query) && (/\brain\b|precip|rainfall|inches|kxrain/.test(hay))) {
-    score += 0.5;
+    const localRain = marketMatchesHub(market, hub) && isRainMarket(market);
+    const wrongCityRain = isWrongCityRainMarket(market, hub);
+    if (localRain) {
+      score += 0.65;
+    } else if (wrongCityRain && hubHasRainSeries(hub) && matched) {
+      score -= 1.25;
+    } else if (!matched && !isProxy) {
+      score += 0.5;
+    } else if (!hubHasRainSeries(hub)) {
+      score += 0.35;
+    }
   }
   // Rain-only risk queries must not retrieve temperature markets
   if (
@@ -270,6 +288,12 @@ export async function retrieveMarketsForRisks(
   const byTicker = new Map<string, RetrievedMarket>();
 
   for (const risk of risks) {
+    const { hub, matched, isProxy } = resolveWeatherHub(location, risk.query, markets);
+    const isRainRisk = /heavy rain|bad weather|rainfall|inclement|\brain\b/i.test(risk.name + risk.query);
+    const isTempRisk = /cold weather|hot weather|temperature|extreme heat|low temp/i.test(
+      risk.name + risk.query,
+    );
+
     const scored = markets
       .map((market) =>
         scoreMarket(risk.query, market, risk.name, horizonMonths, location),
@@ -278,7 +302,21 @@ export async function retrieveMarketsForRisks(
 
     // If we have enough near-horizon matches, drop far-dated noise for this risk
     const near = scored.filter((m) => isWithinHorizonSlack(m.closeTime, horizonMonths));
-    const shortlist = (near.length >= Math.min(4, topK) ? near : scored).slice(0, topK);
+    let shortlist = (near.length >= Math.min(4, topK) ? near : scored).slice(0, topK * 2);
+
+    const weatherCtx = {
+      hub,
+      matched,
+      isProxy,
+      availableMarkets: markets,
+    };
+
+    // Hard exclude wrong-city rain/temp when hub has local markets in the index
+    if ((isRainRisk || isTempRisk) && (matched || isProxy)) {
+      shortlist = filterWeatherByLocation(shortlist, weatherCtx);
+    }
+
+    shortlist = shortlist.slice(0, topK);
 
     for (const item of shortlist) {
       const existing = byTicker.get(item.ticker);
