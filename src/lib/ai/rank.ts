@@ -143,16 +143,27 @@ export function pickHedgeSide(
   return "yes";
 }
 
-function heuristicRank(
-  candidates: RetrievedMarket[],
-  max = 5,
-  context?: {
-    location?: string;
-    business?: string;
-    horizon?: string;
-    risks?: RiskExtraction;
-  },
-): RankResponse {
+type RankContext = {
+  location?: string;
+  business?: string;
+  horizon?: string;
+  risks?: RiskExtraction;
+};
+
+type RankScoringEnv = {
+  loc: string;
+  riskText: string;
+  wantHikeHedge: boolean;
+  wantDemandHedge: boolean;
+  wantColdHedge: boolean;
+  wantHeatHedge: boolean;
+  wantRainHedge: boolean;
+  horizonMonths: ReturnType<typeof parseHorizonMonths>;
+  severityByRisk: Map<string, string>;
+  weather: ReturnType<typeof resolveWeatherHub>;
+};
+
+function buildRankScoringEnv(context?: RankContext): RankScoringEnv {
   const loc = `${context?.location || ""} ${context?.business || ""}`.toLowerCase();
   const riskText = [
     context?.business || "",
@@ -160,161 +171,191 @@ function heuristicRank(
   ]
     .join(" ")
     .toLowerCase();
-  const wantHikeHedge =
-    /hike|rates? go up|floating|interest rates? rise|mortgage|loan|fed rate/i.test(riskText);
-  const wantDemandHedge = /recession|fewer customers|unemployment|economic slowdown|demand/i.test(riskText);
-  const wantColdHedge = /cold weather|temperatures stay cold|low temp|below 50/i.test(riskText);
-  const wantHeatHedge = /hot weather|extreme heat|temperatures stay hot|heat wave/i.test(riskText);
-  const wantRainHedge = /heavy rain|inclement|\brain\b|precip/i.test(riskText);
+  return {
+    loc,
+    riskText,
+    wantHikeHedge:
+      /hike|rates? go up|floating|interest rates? rise|mortgage|loan|fed rate/i.test(riskText),
+    wantDemandHedge: /recession|fewer customers|unemployment|economic slowdown|demand/i.test(riskText),
+    wantColdHedge: /cold weather|temperatures stay cold|low temp|below 50/i.test(riskText),
+    wantHeatHedge: /hot weather|extreme heat|temperatures stay hot|heat wave/i.test(riskText),
+    wantRainHedge: /heavy rain|inclement|\brain\b|precip/i.test(riskText),
+    horizonMonths: parseHorizonMonths(context?.horizon),
+    severityByRisk: new Map(
+      (context?.risks?.risks || []).map((r) => [r.name.toLowerCase(), r.severity] as const),
+    ),
+    weather: resolveWeatherHub(context?.location, context?.business),
+  };
+}
 
-  const horizonMonths = parseHorizonMonths(context?.horizon);
-  const severityByRisk = new Map(
-    (context?.risks?.risks || []).map((r) => [r.name.toLowerCase(), r.severity] as const),
-  );
-  const weather = resolveWeatherHub(context?.location, context?.business);
-  const scored = [...candidates]
-    .filter((c) => c.title.length < 160) // drop multi-condition mega markets
-    .filter((c) => !shouldSkipMarket(c))
-    .map((c) => {
-    let boost = c.score;
-    const matchedSev = severityByRisk.get((c.matchedRisk || "").toLowerCase());
-    if (matchedSev === "high") boost += 0.55;
-    else if (matchedSev === "medium") boost += 0.15;
-    else if (matchedSev === "low") boost -= 0.1;
-    const hay = `${c.title} ${c.ticker} ${c.category} ${c.seriesTicker || ""} ${c.yesSubTitle || ""}`.toLowerCase();
-    boost += weatherLocationScore(c, weather.hub, {
-      matched: weather.matched,
-      isProxy: weather.isProxy,
-    });
-    // Prefer mid-priced strikes (~30–70¢) for the side we'd buy
-    const side = pickHedgeSide(c, {
-      business: context?.business,
-      risks: context?.risks,
-    });
-    const sideAsk = side === "yes" ? c.yesAsk : c.noAsk;
-    boost += midStrikeScore(sideAsk);
-    if (/austin|texas/.test(loc) && /austin|texas|hurcoasttex|dallas|houston|rainaus|raindal|rainhou/.test(hay)) boost += 0.25;
-    if (/heat|outdoor|temp|venue|wedding/.test(loc) && wantHeatHedge && (/>\s*\d+|above|high temp|heat|maximum temperature/.test(hay))) {
-      boost += 0.25;
+/** Heuristic boost score shared by pure heuristic rank and LLM hybrid re-rank. */
+export function scoreCandidate(
+  c: RetrievedMarket,
+  context?: RankContext,
+  env?: RankScoringEnv,
+): number {
+  const e = env ?? buildRankScoringEnv(context);
+  let boost = c.score;
+  const matchedSev = e.severityByRisk.get((c.matchedRisk || "").toLowerCase());
+  if (matchedSev === "high") boost += 0.55;
+  else if (matchedSev === "medium") boost += 0.15;
+  else if (matchedSev === "low") boost -= 0.1;
+  const hay = `${c.title} ${c.ticker} ${c.category} ${c.seriesTicker || ""} ${c.yesSubTitle || ""}`.toLowerCase();
+  boost += weatherLocationScore(c, e.weather.hub, {
+    matched: e.weather.matched,
+    isProxy: e.weather.isProxy,
+  });
+  const side = pickHedgeSide(c, {
+    business: context?.business,
+    risks: context?.risks,
+  });
+  const sideAsk = side === "yes" ? c.yesAsk : c.noAsk;
+  boost += midStrikeScore(sideAsk);
+  if (/austin|texas/.test(e.loc) && /austin|texas|hurcoasttex|dallas|houston|rainaus|raindal|rainhou/.test(hay)) {
+    boost += 0.25;
+  }
+  if (
+    /heat|outdoor|temp|venue|wedding/.test(e.loc) &&
+    e.wantHeatHedge &&
+    />\s*\d+|above|high temp|heat|maximum temperature/.test(hay)
+  ) {
+    boost += 0.25;
+  }
+  if (e.wantRainHedge && /\brain\b|precip|inches|kxrain/.test(hay)) {
+    boost += 0.55;
+  }
+  if (e.wantRainHedge && /temp|temperature|highny|lowtnyc/.test(hay) && !(/\brain\b|precip|kxrain/.test(hay))) {
+    boost -= 0.5;
+  }
+  if (/heavy rain|inclement|\brain\b/i.test(c.matchedRisk || "") && classifyMarket(c.title, c.ticker).isTemp) {
+    boost -= 1.5;
+  }
+  if (
+    !marketMatchesRisk({
+      marketTitle: c.title,
+      marketTicker: c.ticker,
+      matchedRisk: c.matchedRisk || "",
+    })
+  ) {
+    boost -= 2;
+  }
+  if ((e.wantHikeHedge || e.wantRainHedge) && !e.wantColdHedge && !e.wantHeatHedge) {
+    if (
+      /temp|temperature|highny|lowtnyc|hightatl|minimum temperature|maximum temperature/.test(hay) &&
+      !(/\brain\b|precip|kxrain/.test(hay))
+    ) {
+      boost -= 0.85;
     }
-    if (wantRainHedge && /\brain\b|precip|inches|kxrain/.test(hay)) {
-      boost += 0.55;
+  }
+  if (
+    /food|dairy|milk|grocery|coffee bean|costs? rise|energy|natural gas|fuel/i.test(c.matchedRisk || "") &&
+    /temp|temperature|°/.test(hay)
+  ) {
+    boost -= 1.2;
+  }
+  if (e.wantColdHedge) {
+    const coldYes = /<\s*\d+|below\b|or below/i.test(hay);
+    const warmYes = />\s*\d+|above\b|or above/i.test(hay);
+    const bucket = /-B\d/i.test(c.ticker) || /\d+\s*[-–to]+\s*\d+\s*°/i.test(hay);
+    if (coldYes && /temp|temperature|lowt|minimum/.test(hay)) boost += 1.05;
+    if (warmYes && /temp|temperature|lowt|minimum|high/.test(hay)) boost += 0.35;
+    if (bucket && /temp|temperature|minimum/.test(hay)) boost += 0.15;
+    if (
+      /high|highest|maximum|highny|hightatl|highaus|highmia|highchi/.test(hay) &&
+      /temp|temperature/.test(hay) &&
+      !/minimum|lowt/.test(hay)
+    ) {
+      boost -= 1.15;
     }
-    if (wantRainHedge && /temp|temperature|highny|lowtnyc/.test(hay) && !(/\brain\b|precip|kxrain/.test(hay))) {
+    if (bucket && !coldYes && side === "yes") boost -= 0.9;
+    if (/cold weather/i.test(c.matchedRisk || "") && /temp|temperature|climate|weather|lowt/.test(hay)) {
+      boost += 0.2;
+    }
+  }
+  if (e.wantHeatHedge) {
+    if (/>\s*\d+|above\b|or above|high|highest|maximum/i.test(hay) && /temp|temperature/.test(hay)) {
+      boost += 0.85;
+    }
+    if (
+      /<\s*\d+|below\b|or below|low|lowest|minimum/i.test(hay) &&
+      /temp|temperature/.test(hay) &&
+      !/high|maximum/.test(hay)
+    ) {
+      boost -= 0.7;
+    }
+  }
+  if (/los angeles|california/.test(e.loc) && /los angeles|california|lax|la\b/.test(hay)) {
+    boost += 0.45;
+  }
+  if (/storm|hurricane|\brain\b/.test(e.loc) && /hurricane|storm|\brain\b/.test(hay)) boost += 0.35;
+  if (
+    /election|ukraine|president|nominee|congress|senate/.test(hay) &&
+    !/election|vote|politic|regulation|tariff/.test(e.riskText)
+  ) {
+    boost -= 0.95;
+  }
+  if (!e.wantHikeHedge && /kxfed|feddecision|fed hike|fed holds|federal funds|effr|fomc/.test(hay)) {
+    boost -= 0.65;
+  }
+  if (
+    /recession|unemployment|gdp/.test(hay) &&
+    /venue|wedding|hospitality|hotel|retail|coffee|cafe|café|restaurant|car wash|truck/.test(e.loc)
+  ) {
+    if (/recession|unemployment/.test(hay) && !/kxfed|feddecision|federal funds/.test(hay)) {
+      boost += 0.08;
+    }
+  }
+  if (/hike|interest|floating|loan|mortgage|fed/.test(e.riskText) && /hike|feddecision|effr|fed funds|kxfed/.test(hay)) {
+    boost += 0.4;
+  }
+  if (
+    /fx|forex|currency|euro|yen|peso|pound|import|export|usd/.test(e.riskText) &&
+    /eur|jpy|gbp|fx|peso|yen|euro|kxeur|kxusd|kxgbp/.test(hay)
+  ) {
+    boost += 0.5;
+  }
+  if (/coffee|cafe|café/.test(e.riskText) && /coffee|kxcoffee/.test(hay)) {
+    boost += 0.55;
+  }
+  if (
+    /oil|brent|wti|crude|gold|copper|diesel|gasoline|fuel|energy|nat ?gas|commodity/.test(e.riskText) &&
+    /oil|brent|wti|crude|gold|copper|diesel|gas|natgas|kxbrent|kxwti|kxgold|kxcopper|aaagas|kxnatgas/.test(hay)
+  ) {
+    boost += 0.5;
+  }
+  if (e.wantDemandHedge) {
+    if (/recession|nber|kxrecss|unemployment|u-?3|kxu3|jobless/i.test(hay)) boost += 0.65;
+    if (/\bgdp\b|kxgdp/i.test(hay) && !/kxfed|feddecision|federal funds/i.test(hay)) boost += 0.4;
+    if (/retail sales|kxretail/i.test(hay)) boost += 0.45;
+    if (/kxfed|feddecision|fed hike|federal funds|effr|fomc/i.test(hay) && !e.wantHikeHedge) {
       boost -= 0.5;
     }
-    // Rain risk label on a temperature market — never a valid hedge
-    if (/heavy rain|inclement|\brain\b/i.test(c.matchedRisk || "") && classifyMarket(c.title, c.ticker).isTemp) {
-      boost -= 1.5;
-    }
-    if (
-      !marketMatchesRisk({
-        marketTitle: c.title,
-        marketTicker: c.ticker,
-        matchedRisk: c.matchedRisk || "",
-      })
-    ) {
-      boost -= 2;
-    }
-    // Don't use temperature as a filler for rates / rain-only lists unless weather risks asked for it
-    if ((wantHikeHedge || wantRainHedge) && !wantColdHedge && !wantHeatHedge) {
-      if (/temp|temperature|highny|lowtnyc|hightatl|minimum temperature|maximum temperature/.test(hay) && !(/\brain\b|precip|kxrain/.test(hay))) {
-        boost -= 0.85;
-      }
-    }
-    // Food / dairy / coffee / energy costs ≠ temperature
-    if (/food|dairy|milk|grocery|coffee bean|costs? rise|energy|natural gas|fuel/i.test(c.matchedRisk || "") && /temp|temperature|°/.test(hay)) {
-      boost -= 1.2;
-    }
-    // Cold Weather risk (any business): prefer true cold strikes; mild bands only with NO
-    if (wantColdHedge) {
-      const coldYes = /<\s*\d+|below\b|or below/i.test(hay);
-      const warmYes = />\s*\d+|above\b|or above/i.test(hay);
-      const bucket = /-B\d/i.test(c.ticker) || /\d+\s*[-–to]+\s*\d+\s*°/i.test(hay);
-      if (coldYes && /temp|temperature|lowt|minimum/.test(hay)) boost += 1.05;
-      if (warmYes && /temp|temperature|lowt|minimum|high/.test(hay)) boost += 0.35;
-      if (bucket && /temp|temperature|minimum/.test(hay)) boost += 0.15;
-      if (/high|highest|maximum|highny|hightatl|highaus|highmia|highchi/.test(hay) && /temp|temperature/.test(hay) && !/minimum|lowt/.test(hay)) {
-        boost -= 1.15;
-      }
-      if (bucket && !coldYes && side === "yes") boost -= 0.9;
-      if (/cold weather/i.test(c.matchedRisk || "") && /temp|temperature|climate|weather|lowt/.test(hay)) {
-        boost += 0.2;
-      }
-    }
-    // Hot Weather risk (any business): prefer high / above strikes
-    if (wantHeatHedge) {
-      if (/>\s*\d+|above\b|or above|high|highest|maximum/i.test(hay) && /temp|temperature/.test(hay)) boost += 0.85;
-      if (/<\s*\d+|below\b|or below|low|lowest|minimum/i.test(hay) && /temp|temperature/.test(hay) && !/high|maximum/.test(hay)) {
-        boost -= 0.7;
-      }
-    }
-    if (/los angeles|california/.test(loc) && /los angeles|california|lax|la\b/.test(hay)) {
-      boost += 0.45;
-    }
-    if (/storm|hurricane|\brain\b/.test(loc) && /hurricane|storm|\brain\b/.test(hay)) boost += 0.35;
-    if (/election|ukraine|president|nominee|congress|senate/.test(hay) && !/election|vote|politic|regulation|tariff/.test(riskText)) {
-      boost -= 0.95;
-    }
-    // Fed fillers for cafes / SMBs unless rates are an explicit risk
-    if (!wantHikeHedge && /kxfed|feddecision|fed hike|fed holds|federal funds|effr|fomc/.test(hay)) {
-      boost -= 0.65;
-    }
-    if (/recession|unemployment|gdp/.test(hay) && /venue|wedding|hospitality|hotel|retail|coffee|cafe|café|restaurant|car wash|truck/.test(loc)) {
-      // Mild demand proxy only — do not prefer Fed CPI
-      if (/recession|unemployment/.test(hay) && !/kxfed|feddecision|federal funds/.test(hay)) {
-        boost += 0.08;
-      }
-    }
-    if (/hike|interest|floating|loan|mortgage|fed/.test(riskText) && /hike|feddecision|effr|fed funds|kxfed/.test(hay)) {
-      boost += 0.4;
-    }
-    if (/fx|forex|currency|euro|yen|peso|pound|import|export|usd/.test(riskText) && /eur|jpy|gbp|fx|peso|yen|euro|kxeur|kxusd|kxgbp/.test(hay)) {
-      boost += 0.5;
-    }
-    if (
-      /coffee|cafe|café/.test(riskText) &&
-      /coffee|kxcoffee/.test(hay)
-    ) {
-      boost += 0.55;
-    }
-    if (
-      /oil|brent|wti|crude|gold|copper|diesel|gasoline|fuel|energy|nat ?gas|commodity/.test(riskText) &&
-      /oil|brent|wti|crude|gold|copper|diesel|gas|natgas|kxbrent|kxwti|kxgold|kxcopper|aaagas|kxnatgas/.test(hay)
-    ) {
-      boost += 0.5;
-    }
-    // Consumer / cyclical SMBs — prefer recession & unemployment over Fed fillers
-    if (wantDemandHedge) {
-      if (/recession|nber|kxrecss|unemployment|u-?3|kxu3|jobless/i.test(hay)) boost += 0.65;
-      if (/\bgdp\b|kxgdp/i.test(hay) && !/kxfed|feddecision|federal funds/i.test(hay)) boost += 0.4;
-      if (/retail sales|kxretail/i.test(hay)) boost += 0.45;
-      if (/kxfed|feddecision|fed hike|federal funds|effr|fomc/i.test(hay) && !wantHikeHedge) {
-        boost -= 0.5;
-      }
-    }
-    // Prefer Fed funds level / exact 25bps; demote holds and rare mega-hikes
-    if (wantHikeHedge) {
-      if (/fed funds above|federal funds.*above|effr/i.test(hay)) boost += 0.55;
-      if (/\bhike\b/.test(hay) && /25\s*bps/i.test(hay) && !/>\s*25/.test(hay)) boost += 0.4;
-      if (/\bhike\b/.test(hay) && !/0\s*bps|holds?|maintain|>\s*25/i.test(hay)) boost += 0.25;
-      if (/holds? rates|maintain|0\s*bps|fed holds/i.test(hay)) boost -= 0.55;
-      if (/\bcut\b/.test(hay) && !/\bhike\b/.test(hay)) boost -= 0.35;
-    }
-    // Near-settled quotes leave almost no hedge payoff
-    if (c.yesAsk >= 0.88 || c.yesAsk <= 0.12 || c.noAsk >= 0.88 || c.noAsk <= 0.12) {
-      boost -= 1.2;
-    }
-    if (/-T\d+|be >|above|over|recession/.test(c.ticker + c.title)) boost += 0.1;
-    if (/-B\d/.test(c.ticker)) boost -= 0.08;
-    // Prefer some liquidity
-    if (c.volume + c.openInterest > 100) boost += 0.05;
-    boost += horizonFitScore(c.closeTime, horizonMonths);
-    return { c, boost };
-  });
+  }
+  if (e.wantHikeHedge) {
+    if (/fed funds above|federal funds.*above|effr/i.test(hay)) boost += 0.55;
+    if (/\bhike\b/.test(hay) && /25\s*bps/i.test(hay) && !/>\s*25/.test(hay)) boost += 0.4;
+    if (/\bhike\b/.test(hay) && !/0\s*bps|holds?|maintain|>\s*25/i.test(hay)) boost += 0.25;
+    if (/holds? rates|maintain|0\s*bps|fed holds/i.test(hay)) boost -= 0.55;
+    if (/\bcut\b/.test(hay) && !/\bhike\b/.test(hay)) boost -= 0.35;
+  }
+  if (c.yesAsk >= 0.88 || c.yesAsk <= 0.12 || c.noAsk >= 0.88 || c.noAsk <= 0.12) {
+    boost -= 1.2;
+  }
+  if (/-T\d+|be >|above|over|recession/.test(c.ticker + c.title)) boost += 0.1;
+  if (/-B\d/.test(c.ticker)) boost -= 0.08;
+  if (c.volume + c.openInterest > 100) boost += 0.05;
+  boost += horizonFitScore(c.closeTime, e.horizonMonths);
+  return boost;
+}
 
-  scored.sort((a, b) => b.boost - a.boost);
+function seriesKey(market: RetrievedMarket): string {
+  return market.seriesTicker || market.eventTicker.split("-")[0] || market.ticker;
+}
 
+function pickScoredCandidates(
+  scored: { c: RetrievedMarket; boost: number }[],
+  max: number,
+): { c: RetrievedMarket; boost: number }[] {
   const picked: typeof scored = [];
   const seriesCount = new Map<string, number>();
   const riskCount = new Map<string, number>();
@@ -329,7 +370,7 @@ function heuristicRank(
     ) {
       continue;
     }
-    const series = row.c.seriesTicker || row.c.eventTicker.split("-")[0] || row.c.ticker;
+    const series = seriesKey(row.c);
     const sCount = seriesCount.get(series) || 0;
     const rCount = riskCount.get(row.c.matchedRisk) || 0;
     if (sCount >= 1) continue;
@@ -340,33 +381,107 @@ function heuristicRank(
     if (picked.length >= max) break;
   }
 
-  const hedges = picked.map((row, i) => {
-    const c = row.c;
-    const side = pickHedgeSide(c, {
-      business: context?.business,
-      risks: context?.risks,
-    });
-    const displayTitle = shortenDisplayTitle(c.title, c.yesSubTitle);
-    const locationNote =
-      /austin|texas/.test(loc) && !/austin|texas/.test(displayTitle.toLowerCase())
-        ? " Exact Austin markets may be closed today — this is the closest open weather/macro proxy."
-        : "";
-    return {
-      ticker: c.ticker,
-      side,
-      relevance: Math.max(0.4, Math.min(0.95, row.boost || 0.5 - i * 0.04)),
-      matchedRisk: c.matchedRisk,
-      rationale: `Buy ${side.toUpperCase()} on “${displayTitle}” — pays when “${c.matchedRisk}” hits.${locationNote}`,
-      caveat:
-        "Kalshi contracts are imperfect hedges — they may not move one-for-one with your actual business loss.",
-    };
+  return picked;
+}
+
+function toHeuristicRankedHedge(
+  c: RetrievedMarket,
+  boost: number,
+  index: number,
+  context?: RankContext,
+): RankedHedge {
+  const side = pickHedgeSide(c, {
+    business: context?.business,
+    risks: context?.risks,
   });
+  const displayTitle = shortenDisplayTitle(c.title, c.yesSubTitle);
+  const loc = `${context?.location || ""} ${context?.business || ""}`.toLowerCase();
+  const locationNote =
+    /austin|texas/.test(loc) && !/austin|texas/.test(displayTitle.toLowerCase())
+      ? " Exact Austin markets may be closed today — this is the closest open weather/macro proxy."
+      : "";
+  return {
+    ticker: c.ticker,
+    side,
+    relevance: Math.max(0.4, Math.min(0.95, boost || 0.5 - index * 0.04)),
+    matchedRisk: c.matchedRisk,
+    rationale: `Buy ${side.toUpperCase()} on “${displayTitle}” — pays when “${c.matchedRisk}” hits.${locationNote}`,
+    caveat:
+      "Kalshi contracts are imperfect hedges — they may not move one-for-one with your actual business loss.",
+  };
+}
+
+function heuristicRank(candidates: RetrievedMarket[], max = 5, context?: RankContext): RankResponse {
+  const env = buildRankScoringEnv(context);
+  const scored = [...candidates]
+    .filter((c) => c.title.length < 160)
+    .filter((c) => !shouldSkipMarket(c))
+    .map((c) => ({ c, boost: scoreCandidate(c, context, env) }))
+    .sort((a, b) => b.boost - a.boost);
+
+  const picked = pickScoredCandidates(scored, max);
+  const hedges = picked.map((row, i) => toHeuristicRankedHedge(row.c, row.boost, i, context));
 
   return {
     overview:
       "Shield matched open Kalshi markets to your described risks. Review each rationale before trading — this is a recommendation, not advice.",
     hedges,
   };
+}
+
+/** Re-order LLM picks by heuristic score; backfill from pure heuristic rank if needed. */
+function hybridRankLlmPicks(
+  llmHedges: RankedHedge[],
+  candidates: RetrievedMarket[],
+  context: RankContext,
+  max = 5,
+): RankedHedge[] {
+  const byTicker = new Map(candidates.map((c) => [c.ticker, c]));
+  const env = buildRankScoringEnv(context);
+
+  const scored = llmHedges
+    .flatMap((h) => {
+      const market = byTicker.get(h.ticker);
+      if (!market || shouldSkipMarket(market)) return [];
+      const matchedRisk = h.matchedRisk || market.matchedRisk || "";
+      if (
+        !marketMatchesRisk({
+          marketTitle: market.title,
+          marketTicker: market.ticker,
+          matchedRisk,
+        })
+      ) {
+        return [];
+      }
+      return [{ hedge: h, market, boost: scoreCandidate(market, context, env) }];
+    })
+    .sort((a, b) => b.boost - a.boost);
+
+  const seriesSeen = new Set<string>();
+  const tickerSeen = new Set<string>();
+  const picked: RankedHedge[] = [];
+
+  for (const row of scored) {
+    const series = seriesKey(row.market);
+    if (seriesSeen.has(series)) continue;
+    seriesSeen.add(series);
+    tickerSeen.add(row.hedge.ticker);
+    picked.push(row.hedge);
+    if (picked.length >= max) return picked;
+  }
+
+  for (const h of heuristicRank(candidates, max, context).hedges) {
+    if (picked.length >= max) break;
+    if (tickerSeen.has(h.ticker)) continue;
+    const market = byTicker.get(h.ticker);
+    const series = market ? seriesKey(market) : h.ticker.split("-")[0] || h.ticker;
+    if (seriesSeen.has(series)) continue;
+    seriesSeen.add(series);
+    tickerSeen.add(h.ticker);
+    picked.push(h);
+  }
+
+  return picked;
 }
 
 export async function rankHedges(input: {
@@ -542,21 +657,18 @@ Return STRICT JSON:
         };
       });
 
-    // One contract per series — avoid three nearly identical gas/FX strikes
-    const seriesSeen = new Set<string>();
-    const deduped = hedges.filter((h) => {
-      const market = byTicker.get(h.ticker);
-      const series =
-        market?.seriesTicker || market?.eventTicker.split("-")[0] || h.ticker.split("-")[0] || h.ticker;
-      if (seriesSeen.has(series)) return false;
-      seriesSeen.add(series);
-      return true;
-    }).slice(0, 5);
+    const rankContext: RankContext = {
+      location: input.location,
+      business: input.business || input.risks.businessSummary,
+      horizon: input.horizon,
+      risks: input.risks,
+    };
+    const hybrid = hybridRankLlmPicks(hedges, input.candidates, rankContext, 5);
 
-    if (deduped.length === 0) {
+    if (hybrid.length === 0) {
       return fallback();
     }
-    return { overview: parsed.data.overview, hedges: deduped };
+    return { overview: parsed.data.overview, hedges: hybrid };
   } catch {
     return fallback();
   }
