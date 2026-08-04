@@ -12,8 +12,17 @@ import {
   shouldSkipMarket,
 } from "@/lib/markets/filters";
 import { ensureMarketIndex } from "@/lib/markets/index";
+import { resolveWeatherHub, weatherProxyNote } from "@/lib/markets/locations";
 import type { IndexedMarket } from "@/lib/markets/types";
-import { buildPaysWhenLine, resolveMatchedRisk } from "./explain";
+import {
+  buildHedgeSummary,
+  buildPaysWhenLine,
+  buildWhyHedge,
+  describeHorizonFit,
+  midStrikeScore,
+  resolveMatchedRisk,
+  type HorizonFit,
+} from "./explain";
 import { sizeBinaryHedge, type Side } from "./size";
 
 export type HedgeRequest = {
@@ -34,8 +43,16 @@ export type HedgeRecommendation = {
   caveat: string;
   matchedRisk: string;
   paysWhen: string;
+  /** One-line card summary (covers risk + pays if). */
+  hedgeSummary: string;
+  /** Deeper causal explanation for Why This Hedge. */
+  whyHedge: string;
   /** Optional live context (e.g. current Fed funds rate). */
   marketContext?: string;
+  /** Weather location proxy note when not local. */
+  locationNote?: string;
+  /** How well close date fits the user's horizon. */
+  horizonFit?: HorizonFit;
   closeTime: string;
   contracts: number;
   askPrice: number;
@@ -107,9 +124,14 @@ export async function runHedgePipeline(
   const candidates = await retrieveMarketsForRisks(
     risks.risks.map((r) => ({
       name: r.name,
-      query: `${r.searchQuery} ${r.hurtIf} ${r.description}`,
+      query: `${r.searchQuery} ${r.hurtIf} ${r.description} ${input.location || ""}`,
     })),
-    { topKPerRisk: 12, maxTotal: 40, horizon: input.horizon },
+    {
+      topKPerRisk: 12,
+      maxTotal: 40,
+      horizon: input.horizon,
+      location: input.location,
+    },
   );
 
   const ranked = await rankHedges({
@@ -120,6 +142,8 @@ export async function runHedgePipeline(
     location: input.location,
     business: input.business,
   });
+
+  const weather = resolveWeatherHub(input.location, input.business);
 
   const byTicker = new Map<string, IndexedMarket & { matchedRisk?: string }>();
   for (const c of candidates) {
@@ -152,13 +176,7 @@ export async function runHedgePipeline(
           matchedRisk: c.matchedRisk,
         };
       }),
-  ].sort((a, b) => {
-    const sev =
-      riskSeverityOrder(a.matchedRisk, risks.risks) -
-      riskSeverityOrder(b.matchedRisk, risks.risks);
-    if (sev !== 0) return sev;
-    return (b.relevance || 0) - (a.relevance || 0);
-  });
+  ];
 
   const needsEffr = picks.some((h) => {
     const m = byTicker.get(h.ticker);
@@ -170,19 +188,14 @@ export async function runHedgePipeline(
   ]);
   const effrContext = effr ? formatEffrContext(effr) : undefined;
 
-  const recommendations: HedgeRecommendation[] = [];
-  const seenSeries = new Set<string>();
+  type SizedPick = HedgeRecommendation & { _sev: number; _mid: number };
+
+  const sizedPicks: SizedPick[] = [];
 
   for (const hedge of picks) {
-    if (recommendations.length >= 5) break;
-
     const market = byTicker.get(hedge.ticker);
     if (!market) continue;
     if (shouldSkipMarket(market)) continue;
-
-    const series =
-      market.seriesTicker || market.eventTicker.split("-")[0] || market.ticker.split("-")[0] || market.ticker;
-    if (seenSeries.has(series)) continue;
 
     const live = liveQuotes.get(hedge.ticker);
     // Skip markets that closed or failed to quote since the last index sync
@@ -217,9 +230,24 @@ export async function runHedgePipeline(
       title,
       matchedRisk,
     });
+    const hedgeSummary = buildHedgeSummary({ matchedRisk, paysWhen });
+    const whyHedge = buildWhyHedge({
+      business: input.business,
+      matchedRisk,
+      title,
+      side: hedge.side,
+      paysWhen,
+    });
+    const horizonFit = describeHorizonFit(closeTime, input.horizon);
+    const locationNote = weatherProxyNote({
+      market,
+      hub: weather.hub,
+      matched: weather.matched,
+      isProxy: weather.isProxy,
+      location: input.location,
+    });
 
-    seenSeries.add(series);
-    recommendations.push({
+    sizedPicks.push({
       ticker: market.ticker,
       eventTicker: market.eventTicker,
       title,
@@ -230,7 +258,11 @@ export async function runHedgePipeline(
       caveat: hedge.caveat,
       matchedRisk,
       paysWhen,
+      hedgeSummary,
+      whyHedge,
       marketContext: isFedFundsLevelMarket(market) ? effrContext : undefined,
+      locationNote,
+      horizonFit,
       closeTime,
       contracts: sized.contracts,
       askPrice: sized.askPrice,
@@ -243,16 +275,34 @@ export async function runHedgePipeline(
       volume,
       openInterest,
       kalshiUrl: kalshiMarketUrl(market.ticker, market.eventTicker),
+      _sev: riskSeverityOrder(matchedRisk, risks.risks),
+      _mid: midStrikeScore(sized.askPrice),
     });
   }
 
-  recommendations.sort((a, b) => {
-    const sev =
-      riskSeverityOrder(a.matchedRisk, risks.risks) -
-      riskSeverityOrder(b.matchedRisk, risks.risks);
-    if (sev !== 0) return sev;
+  // High-severity first, then mid-priced strikes, then relevance
+  sizedPicks.sort((a, b) => {
+    if (a._sev !== b._sev) return a._sev - b._sev;
+    if (b._mid !== a._mid) return b._mid - a._mid;
     return b.relevance - a.relevance;
   });
+
+  const recommendations: HedgeRecommendation[] = [];
+  const seenSeries = new Set<string>();
+
+  for (const pick of sizedPicks) {
+    if (recommendations.length >= 5) break;
+    const market = byTicker.get(pick.ticker);
+    const series =
+      market?.seriesTicker ||
+      market?.eventTicker.split("-")[0] ||
+      pick.ticker.split("-")[0] ||
+      pick.ticker;
+    if (seenSeries.has(series)) continue;
+    seenSeries.add(series);
+    const { _sev: _s, _mid: _m, ...rec } = pick;
+    recommendations.push(rec);
+  }
 
   return {
     businessSummary: risks.businessSummary,

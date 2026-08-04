@@ -37,10 +37,24 @@ const HEDGE_CATEGORIES = new Set([
 
 /** Always try these series first — SMB staples (weather/commodities/fuel) before Fed/macro. */
 const PRIORITY_SERIES: { ticker: string; category: string; title: string }[] = [
-  // Weather / climate (foot traffic)
+  // Weather / climate (foot traffic) — multi-city rain where Kalshi lists it
   { ticker: "KXRAINNYCM", category: "Climate and Weather", title: "Monthly rain in New York" },
   { ticker: "RAINNYCM", category: "Climate and Weather", title: "Monthly rain in New York" },
   { ticker: "KXRAINDNYC", category: "Climate and Weather", title: "Daily rain in NYC" },
+  { ticker: "KXRAINNYC", category: "Climate and Weather", title: "NYC rain" },
+  { ticker: "KXRAINAUSM", category: "Climate and Weather", title: "Rain Austin" },
+  { ticker: "KXRAINLAXM", category: "Climate and Weather", title: "Rain Los Angeles" },
+  { ticker: "KXRAINCHIM", category: "Climate and Weather", title: "Rain Chicago" },
+  { ticker: "KXRAINMIAM", category: "Climate and Weather", title: "Rain Miami" },
+  { ticker: "KXRAINMIA", category: "Climate and Weather", title: "Miami rain" },
+  { ticker: "KXRAINSEA", category: "Climate and Weather", title: "Seattle rain" },
+  { ticker: "KXRAINSEAM", category: "Climate and Weather", title: "Rain Seattle" },
+  { ticker: "KXRAINDALM", category: "Climate and Weather", title: "Rain Dallas" },
+  { ticker: "KXRAINHOU", category: "Climate and Weather", title: "Houston rain" },
+  { ticker: "KXRAINHOUM", category: "Climate and Weather", title: "Rain Houston" },
+  { ticker: "KXRAINDENM", category: "Climate and Weather", title: "Rain Denver" },
+  { ticker: "KXRAINSFOM", category: "Climate and Weather", title: "Rain San Francisco" },
+  { ticker: "KXRAINNO", category: "Climate and Weather", title: "New Orleans rain" },
   { ticker: "KXHIGHNY", category: "Climate and Weather", title: "Highest temperature in NYC" },
   { ticker: "KXLOWTNYC", category: "Climate and Weather", title: "Lowest temperature in NYC" },
   { ticker: "HIGHAUS", category: "Climate and Weather", title: "Highest temperature in Austin" },

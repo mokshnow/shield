@@ -13,8 +13,8 @@
   --accent-strong: #2ae8a8;
   --danger: #d9785c;
   --card: rgba(1, 32, 26, 0.85);
-  --line: rgba(0, 221, 148, 0.16);
-  --line-strong: rgba(0, 221, 148, 0.42);
+  --line: rgba(0, 221, 148, 0.22);
+  --line-strong: rgba(0, 221, 148, 0.72);
 }
 
 @theme inline {
@@ -407,7 +407,7 @@ body::before {
   right: 0;
   top: calc(100% + 0.45rem);
   z-index: 40;
-  width: min(18.5rem, 72vw);
+  width: min(22rem, 78vw);
   padding: 0.9rem 1rem;
   border-radius: 0.85rem;
   border: 1px solid rgba(201, 169, 98, 0.35);
@@ -446,17 +446,17 @@ body::before {
   color: var(--accent);
 }
 
-.explain-risk-desc {
-  margin: 0 0 0.5rem;
-  color: var(--muted);
-  font-size: 0.85rem;
-  line-height: 1.4;
+.explain-why {
+  margin: 0 0 0.55rem;
+  color: var(--fog);
+  font-size: 0.9rem;
+  line-height: 1.5;
 }
 
 .explain-pays {
   margin: 0;
-  color: var(--fog);
-  font-size: 0.9rem;
+  color: var(--muted);
+  font-size: 0.85rem;
   line-height: 1.45;
 }
 
@@ -487,6 +487,40 @@ body::before {
   color: var(--fog);
   font-size: 0.92rem;
   line-height: 1.4;
+}
+
+.hedge-summary {
+  margin: -0.15rem 0 0.55rem;
+  color: var(--fog);
+  font-size: 0.95rem;
+  line-height: 1.45;
+}
+
+.location-note {
+  margin: -0.35rem 0 0.55rem;
+  color: var(--muted);
+  font-size: 0.85rem;
+  line-height: 1.4;
+  font-style: italic;
+}
+
+.horizon-fit {
+  margin: 0 0 0.85rem;
+  font-size: 0.82rem;
+  line-height: 1.35;
+  letter-spacing: 0.01em;
+}
+
+.horizon-fit-match {
+  color: var(--accent-strong);
+}
+
+.horizon-fit-stretch {
+  color: var(--fog);
+}
+
+.horizon-fit-far {
+  color: var(--muted);
 }
 
 .rationale {

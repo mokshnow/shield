@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { getChatModel, getOpenAI, hasLlmKey } from "./client";
+import { resolveWeatherHub } from "@/lib/markets/locations";
 
 export const RiskFactorSchema = z.object({
   name: z.string(),
@@ -90,8 +91,9 @@ export function simplifyRiskName(name: string, location?: string): string {
     [/^(?:gbp\/?usd|pound\s+(?:appreciation|strength(?:ens)?|rises?))$/i, "Pound Strengthens"],
     [/^dollar\s+(?:appreciation|strength(?:ens)?|rises?)$/i, "Dollar Strengthens"],
     [/^(?:fx\s+(?:volatility|risk|moves?)|currency\s+(?:moves?\s+)?against\s+you|adverse\s+fx)$/i, "Currency Against You"],
-    [/^(?:demand\s+(?:slowdown|decline|drop|weakness)|fewer\s+customers|recession\s+risk)$/i, "Fewer Customers"],
+    [/^(?:demand\s+(?:slowdown|decline|drop|weakness)|fewer\s+customers|recession(?:\s+risk)?)$/i, "Recession"],
     [/^unemployment\s+(?:rise|increase|spike)$/i, "Unemployment Rises"],
+    [/^economic\s+(?:slowdown|downturn|strain)$/i, "Recession"],
   ];
 
   for (const [pattern, replacement] of replacements) {
@@ -160,12 +162,77 @@ export function simplifyRiskName(name: string, location?: string): string {
   return titleCaseRisk(n);
 }
 
-function simplifyRiskDescription(description: string): string {
+/**
+ * Plain shop-owner line for common risk names — works for ANY business.
+ * Owners are not quants; keep cause → effect in everyday words.
+ */
+function defaultDescriptionForRisk(name: string): string | null {
+  const n = name.toLowerCase();
+  if (/rain|snow|inclement|bad weather|precip/.test(n)) {
+    return "Rain and snow lead to fewer customers.";
+  }
+  if (/cold weather/.test(n)) return "Cold days mean fewer customers.";
+  if (/hot weather|heat/.test(n)) return "Hot days mean fewer customers.";
+  if (/recession|fewer customers|unemployment|demand/.test(n)) {
+    return "Economic slowdown leads to lower demand.";
+  }
+  if (/interest|rate|loan|mortgage|fed rate/.test(n)) {
+    return "Floating mortgage or loan payments go up.";
+  }
+  if (/energy|electric|utility|power|natural gas/.test(n)) {
+    return "Higher power and gas bills cut into profit.";
+  }
+  if (/coffee/.test(n)) return "Higher bean costs squeeze margins.";
+  if (/food|dairy/.test(n)) return "Food and supply costs go up.";
+  if (/fuel|diesel|gas prices|oil/.test(n)) return "Fuel costs go up.";
+  if (/euro|yen|pound|dollar|currency|fx/.test(n)) {
+    return "Currency moves change what you pay or earn.";
+  }
+  return null;
+}
+
+function looksTooAi(description: string): boolean {
+  return (
+    /deters?|discretionary|negatively impacts?|operational|foot traffic|eat into|cash flow|drivers from|precipitation|strain leads|impacts? (your|our|the)/i.test(
+      description,
+    ) || description.split(/\s+/).length > 14
+  );
+}
+
+function simplifyRiskDescription(
+  description: string,
+  context?: { name?: string; business?: string },
+): string {
   let d = description.replace(/\s+/g, " ").trim();
-  // Keep one short sentence
   const sentence = d.split(/(?<=[.!?])\s+/)[0] || d;
   d = sentence.replace(/\s+/g, " ").trim();
-  if (d.length > 90) d = `${d.slice(0, 87).replace(/\s+\S*$/, "")}…`;
+
+  const name = context?.name || "";
+  const canned = defaultDescriptionForRisk(name);
+  // Known risk types always get the same plain line — any business, any owner
+  if (canned) return canned;
+
+  if (looksTooAi(d)) {
+    // Unknown risk name but corporate tone — shorten to something readable
+    d = d
+      .replace(/\bdeters?\b/gi, "keeps away")
+      .replace(/\bdiscretionary\b/gi, "")
+      .replace(/\bnegatively impacts?\b/gi, "hurts")
+      .replace(/\boperational costs?\b/gi, "costs")
+      .replace(/\bfoot traffic\b/gi, "customers")
+      .replace(/\beat into(?:\s+your)?\s+cash flow\b/gi, "go up")
+      .replace(/\s+/g, " ")
+      .trim();
+  } else {
+    d = d
+      .replace(/\bdeters?\b/gi, "keeps away")
+      .replace(/\bdiscretionary\b/gi, "")
+      .replace(/\bfoot traffic\b/gi, "customers")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  if (d.length > 80) d = `${d.slice(0, 77).replace(/\s+\S*$/, "")}…`;
   return d;
 }
 
@@ -200,8 +267,8 @@ function ensureConsumerDemandRisk(
     ...data,
     risks: [
       {
-        name: "Fewer Customers",
-        description: "Hard times mean people skip discretionary visits.",
+        name: "Recession",
+        description: "Economic slowdown leads to lower demand.",
         hurtIf: "recession, rising unemployment, or weak consumer spending",
         searchQuery: DEMAND_SEARCH_QUERY,
         severity: "high" as const,
@@ -233,7 +300,10 @@ function normalizeRiskExtraction(
     risks: data.risks.map((r) => ({
       ...r,
       name: simplifyRiskName(r.name, location),
-      description: simplifyRiskDescription(r.description),
+      description: simplifyRiskDescription(r.description, {
+        name: r.name,
+        business: business || data.businessSummary,
+      }),
     })),
   };
   const withDemand = ensureConsumerDemandRisk(
@@ -241,9 +311,18 @@ function normalizeRiskExtraction(
     business || data.businessSummary || "",
     location,
   );
+  const biz = business || data.businessSummary || "";
   return {
     ...withDemand,
-    risks: sortRisksBySeverity(withDemand.risks),
+    risks: sortRisksBySeverity(
+      withDemand.risks.map((r) => ({
+        ...r,
+        description: simplifyRiskDescription(r.description, {
+          name: r.name,
+          business: biz,
+        }),
+      })),
+    ),
   };
 }
 
@@ -278,10 +357,15 @@ function heuristicRisks(input: {
           : rainSensitive
             ? "Heavy Rain & Inclement Weather"
             : "Bad Weather",
-        description: coldSensitive ? "Wet days cut walk-in traffic." : "Bad weather reduces customers.",
+        description: coldSensitive
+          ? "Cold days mean fewer customers."
+          : "Rain and snow lead to fewer customers.",
         hurtIf: "heavy rain or bad weather",
         searchQuery: rainSensitive
-          ? `rain rainfall precipitation inches ${loc} NYC New York monthly rain KXRAINNYCM`
+          ? (() => {
+              const { hub } = resolveWeatherHub(input.location, input.business);
+              return hub.rainKeywords;
+            })()
           : `high temperature heat hurricane storm weather climate ${loc}`,
         severity: "high",
       });
@@ -323,8 +407,8 @@ function heuristicRisks(input: {
 
   if (risks.length === 0 || isConsumerCyclicalBusiness(input.business, input.location)) {
     risks.push({
-      name: "Fewer Customers",
-      description: "Hard times mean people skip discretionary visits.",
+      name: "Recession",
+      description: "Economic slowdown leads to lower demand.",
       hurtIf: "recession, rising unemployment, or weak consumer spending",
       searchQuery: DEMAND_SEARCH_QUERY,
       severity: "high",
@@ -426,8 +510,8 @@ function heuristicRisks(input: {
 
   if (risks.length === 0) {
     risks.push({
-      name: "Fewer Customers",
-      description: "Hard times mean people skip discretionary visits.",
+      name: "Recession",
+      description: "Economic slowdown leads to lower demand.",
       hurtIf: "recession, rising unemployment, or weak consumer spending",
       searchQuery: DEMAND_SEARCH_QUERY,
       severity: "high",
@@ -470,7 +554,7 @@ Scan every category below and INCLUDE each one that clearly applies (skip ones t
 8. Elections / policy — ONLY if the user clearly mentions politics, regulation, or elections
 
 For cafes, restaurants, car washes, ice cream, retail shops, salons, gyms, and similar consumer SMBs:
-- ALWAYS include "Fewer Customers" — these are cyclical / discretionary; a weak economy, rising unemployment, or soft retail spending cuts visits.
+- ALWAYS include "Recession" — these are cyclical; a weak economy, rising unemployment, or soft retail spending cuts visits.
 - Also prioritize rain/weather (when outdoor or wash/walk-in), key inputs, energy/utilities, and Interest Rates Rise (mortgage / floating loan) when relevant.
 - Do NOT invent election risks unless politics is mentioned. Fed markets belong only under an Interest Rates risk — never as a filler for coffee, rain, food, or demand.
 
@@ -484,13 +568,28 @@ Risk "name" format (same simple shop-owner tone for every business):
 - Weather: "Heavy Rain", "Heavy Rain & Inclement Weather", "Cold Weather", "Hot Weather"
 - Rates: "Interest Rates Rise" (preferred) or "Fed Rate Hike"
 - FX: "Euro Strengthens", "Yen Strengthens", "Dollar Strengthens", "Currency Against You"
-- Demand: "Fewer Customers" (required for car washes, retail, cafes, restaurants, salons, gyms, and other discretionary consumer businesses)
+- Demand: "Recession" (required for car washes, retail, cafes, restaurants, salons, gyms, and other discretionary consumer businesses — not "Fewer Customers")
 - Never put city/location in the name
 - Never use jargon: spike, surge, commodity, inflation, supply chain, FOMC, CPI, EFFR, volatility, appreciation
 
-"description" = one short plain sentence (under ~12 words).
+"description" = one short plain sentence ANY shop owner would get (under ~12 words). Same simple tone for every business — cafe, trucking, salon, car wash, etc. No jargon. No corporate AI.
+Pattern: "{cause} → simple effect."
+GOOD (use this tone for every industry):
+- "Rain and snow lead to fewer customers."
+- "Economic slowdown leads to lower demand."
+- "Floating mortgage or loan payments go up."
+- "Higher power and gas bills cut into profit."
+- "Fuel costs go up."
+- "Higher bean costs squeeze margins."
+BAD (never write like this):
+- "Rainy weather deters drivers from getting their cars washed."
+- "Higher loan payments eat into cash flow."
+- "Frequent precipitation negatively impacts foot traffic."
+- "Economic strain leads drivers to skip discretionary purchases."
+Avoid: deters, discretionary, operational, negatively impacts, foot traffic, eat into cash flow, precipitation.
+Prefer: fewer customers, lower demand, payments go up, bills go up, costs go up.
 "hurtIf" = the concrete outcome that hurts them.
-"searchQuery" = keywords for short-dated Kalshi markets (horizon-aware). Rain → rain/rainfall/KXRAINNYCM (not temperature). Coffee → coffee KXCOFFEEMON. Energy → natural gas KXNATGASMON oil Brent WTI. Fuel → diesel gasoline. Food → dairy milk grocery (NOT CPI/Fed). Demand / Fewer Customers → recession KXRECSSNBER unemployment KXU3 GDP KXGDP retail sales KXRETAIL (NOT Fed rate cut). Interest Rates Rise → Fed decision/hike/EFFR/floating mortgage. Never put election/Ukraine in searchQuery unless the risk is political.
+"searchQuery" = keywords for short-dated Kalshi markets (horizon-aware). Rain → rain/rainfall plus the user's city series when known (Austin→KXRAINAUSM, LA→KXRAINLAXM, Chicago→KXRAINCHIM, Miami→KXRAINMIAM, Seattle→KXRAINSEA, Dallas→KXRAINDALM, Houston→KXRAINHOU, Denver→KXRAINDENM, SF→KXRAINSFOM, NYC→KXRAINNYCM) — never temperature as a rain proxy. Coffee → coffee KXCOFFEEMON. Energy → natural gas KXNATGASMON oil Brent WTI. Fuel → diesel gasoline. Food → dairy milk grocery (NOT CPI/Fed). Demand / Recession → recession KXRECSSNBER unemployment KXU3 GDP KXGDP retail sales KXRETAIL (NOT Fed rate cut). Interest Rates Rise → Fed decision/hike/EFFR/floating mortgage. Never put election/Ukraine in searchQuery unless the risk is political.
 
 Return STRICT JSON:
 {
@@ -520,7 +619,7 @@ Dollars to protect: $${input.notional}`;
         {
           role: "system",
           content:
-            "For any business the user describes, return JSON with all major hedgeable risks that apply. Reason from the business itself — never a fixed checklist. For car washes, retail, cafes, and other consumer SMBs always include Fewer Customers (recession/unemployment). Use short plain risk names (e.g. Energy Costs Rise).",
+            "For ANY business, return JSON with major hedgeable risks. Always use short plain shop-owner descriptions any owner would understand — never corporate or AI tone. For consumer SMBs always include Recession. Risk names like Energy Costs Rise, Heavy Rain, Recession.",
         },
         { role: "user", content: prompt },
       ],

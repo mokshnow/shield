@@ -100,6 +100,14 @@ export function shortenDisplayTitle(title: string, yesSubTitle?: string): string
     return `Fed ${action} ${bps} (${mon})`;
   }
 
+  // Already-short "Fed hike 25bps (Sep)"
+  m = t.match(/^fed\s+(hike|cut)\s+(>? ?\d+\s*bps)(?:\s*\(([A-Za-z]{3})\))?$/i);
+  if (m) {
+    const action = m[1]!.toLowerCase();
+    const bps = m[2]!.replace(/\s+/g, "");
+    return m[3] ? `Fed ${action} ${bps} (${m[3]})` : `Fed ${action} ${bps}`;
+  }
+
   // Generic "Fed decision…" already short — keep, maybe attach yes
   if (/^fed (decision|meeting|funds)\b/i.test(t) && yes && !t.toLowerCase().includes(yes.toLowerCase())) {
     return `${t.replace(/\?$/, "")} — ${yes}`;

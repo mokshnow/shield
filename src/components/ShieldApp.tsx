@@ -181,7 +181,7 @@ export function ShieldApp() {
               </div>
 
               <button type="submit" className="cta" disabled={loadingRisks}>
-                {loadingRisks ? "Finding risks…" : "Show Risks"}
+                {loadingRisks ? "Finding Risks…" : "Show Risks"}
               </button>
               {error && (
                 <p className="form-error" role="alert">

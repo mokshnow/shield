@@ -1,6 +1,7 @@
 import { getEmbedModel, getLlmClient } from "@/lib/ai/client";
 import { ensureMarketIndex, saveMarketIndex } from "./index";
 import { shouldSkipMarket } from "./filters";
+import { resolveWeatherHub, weatherLocationScore } from "./locations";
 import {
   horizonFitScore,
   isWithinHorizonSlack,
@@ -73,7 +74,12 @@ function hasWord(hay: string, word: string): boolean {
 }
 
 /** Keyword fallback when embeddings are unavailable. */
-function keywordScore(query: string, market: IndexedMarket, horizonMonths?: number): number {
+function keywordScore(
+  query: string,
+  market: IndexedMarket,
+  horizonMonths?: number,
+  location?: string,
+): number {
   const tokens = query
     .toLowerCase()
     .split(/[^a-z0-9]+/)
@@ -87,15 +93,24 @@ function keywordScore(query: string, market: IndexedMarket, horizonMonths?: numb
   }
   let score = hits / tokens.length;
 
-  // Location boosts for city-specific weather series
-  if (/austin|texas|tx\b/.test(query) && /austin|highaus|texas/.test(hay)) {
-    score += 0.45;
+  const { hub, matched, isProxy } = resolveWeatherHub(location, query);
+  score += weatherLocationScore(market, hub, { matched, isProxy });
+
+  // Location boosts for city-specific weather series (legacy extras)
+  if (/austin|texas|tx\b/.test(query) && /austin|highaus|texas|rainaus/.test(hay)) {
+    score += 0.2;
   }
   if (/nyc|new york|manhattan/.test(query) && /nyc|new york|kxhighny|kxlowtnyc|kxrainnyc/.test(hay)) {
-    score += 0.35;
+    score += 0.2;
   }
-  if (/los angeles|california|socal|\bla\b/.test(query) && /los angeles|california|lax|la\b|socal/.test(hay)) {
-    score += 0.45;
+  if (/los angeles|california|socal|\bla\b/.test(query) && /los angeles|california|lax|rainlax|la\b|socal/.test(hay)) {
+    score += 0.2;
+  }
+  if (/chicago/.test(query) && /chicago|rainchim|highchi/.test(hay)) score += 0.2;
+  if (/miami|florida/.test(query) && /miami|rainmia|highmia/.test(hay)) score += 0.2;
+  if (/seattle/.test(query) && /seattle|rainsea/.test(hay)) score += 0.2;
+  if (/dallas|houston|denver|san francisco|\bsf\b/.test(query) && /dallas|houston|denver|san francisco|raindal|rainhou|rainden|rainsfo/.test(hay)) {
+    score += 0.2;
   }
   if (/heat|temperature|temp|outdoor|storm|hurricane/.test(query) && /temp|heat|hurricane|storm|weather|climate/.test(hay)) {
     score += 0.15;
@@ -106,13 +121,17 @@ function keywordScore(query: string, market: IndexedMarket, horizonMonths?: numb
   if (/\brain\b|precip|rainfall|inches/.test(query) && (/\brain\b|precip|rainfall|inches|kxrain/.test(hay))) {
     score += 0.5;
   }
-  // Don't treat rain risk as a temperature match
+  // Don't treat rain or energy risk as a temperature match
   if (
-    /\brain\b|precip|rainfall/.test(query) &&
-    /temp|temperature|highny|lowtnyc|hightatl/.test(hay) &&
+    /\brain\b|precip|rainfall|energy|electric|utility|power|natural gas/.test(query) &&
+    /temp|temperature|highny|lowtnyc|hightatl|minimum temperature|maximum temperature/.test(hay) &&
     !(/\brain\b|precip|kxrain/.test(hay))
   ) {
-    score -= 0.4;
+    score -= 0.55;
+  }
+  // Car wash: low/min temp is the wrong direction (they do better when hot)
+  if (/car wash|auto detail|detailing/.test(query) && /low|minimum|below|lowtnyc/.test(hay) && /temp|temperature/.test(hay)) {
+    score -= 0.7;
   }
   // Hard-reject election / geopolitics fillers unless the risk is political
   const wantsPolitics = /election|vote|politic|regulation|tariff|nominee|president/.test(query);
@@ -184,11 +203,14 @@ function scoreMarket(
   market: IndexedMarket,
   matchedRisk: string,
   horizonMonths: number | undefined,
+  location?: string,
   queryVec?: number[],
   emb?: number[],
 ): RetrievedMarket {
   const base =
-    emb && queryVec ? cosine(queryVec, emb) : keywordScore(query, market, horizonMonths);
+    emb && queryVec
+      ? cosine(queryVec, emb)
+      : keywordScore(query, market, horizonMonths, location);
   return {
     ...market,
     score: base + (emb && queryVec ? horizonFitScore(market.closeTime, horizonMonths) : 0),
@@ -198,11 +220,12 @@ function scoreMarket(
 
 export async function retrieveMarketsForRisks(
   risks: { name: string; query: string }[],
-  options?: { topKPerRisk?: number; maxTotal?: number; horizon?: string },
+  options?: { topKPerRisk?: number; maxTotal?: number; horizon?: string; location?: string },
 ): Promise<RetrievedMarket[]> {
   const topK = options?.topKPerRisk ?? 12;
   const maxTotal = options?.maxTotal ?? 40;
   const horizonMonths = parseHorizonMonths(options?.horizon);
+  const location = options?.location;
 
   // Keyword retrieval only during hedge requests — per-risk embedding
   // calls add multi-second latency on Gemini free tier.
@@ -213,7 +236,9 @@ export async function retrieveMarketsForRisks(
 
   for (const risk of risks) {
     const scored = markets
-      .map((market) => scoreMarket(risk.query, market, risk.name, horizonMonths))
+      .map((market) =>
+        scoreMarket(risk.query, market, risk.name, horizonMonths, location),
+      )
       .sort((a, b) => b.score - a.score);
 
     // If we have enough near-horizon matches, drop far-dated noise for this risk

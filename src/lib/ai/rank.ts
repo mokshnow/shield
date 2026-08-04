@@ -1,4 +1,4 @@
-import { getChatModel, getOpenAI, hasLlmKey } from "./client";
+import { midStrikeScore } from "@/lib/hedge/explain";
 import { cleanKalshiText, shortenDisplayTitle } from "@/lib/kalshi/titles";
 import { shouldSkipMarket } from "@/lib/markets/filters";
 import {
@@ -6,9 +6,11 @@ import {
   horizonFitScore,
   parseHorizonMonths,
 } from "@/lib/markets/horizon";
+import { resolveWeatherHub, weatherLocationScore } from "@/lib/markets/locations";
 import { z } from "zod";
 import type { RetrievedMarket } from "@/lib/markets/embed";
 import type { RiskExtraction } from "./risks";
+import { getChatModel, getOpenAI, hasLlmKey } from "./client";
 
 export const RankedHedgeSchema = z.object({
   ticker: z.string(),
@@ -128,6 +130,7 @@ function heuristicRank(
   const severityByRisk = new Map(
     (context?.risks?.risks || []).map((r) => [r.name.toLowerCase(), r.severity] as const),
   );
+  const weather = resolveWeatherHub(context?.location, context?.business);
   const scored = [...candidates]
     .filter((c) => c.title.length < 160) // drop multi-condition mega markets
     .filter((c) => !shouldSkipMarket(c))
@@ -138,7 +141,18 @@ function heuristicRank(
     else if (matchedSev === "medium") boost += 0.15;
     else if (matchedSev === "low") boost -= 0.1;
     const hay = `${c.title} ${c.ticker} ${c.category} ${c.seriesTicker || ""} ${c.yesSubTitle || ""}`.toLowerCase();
-    if (/austin|texas/.test(loc) && /austin|texas|hurcoasttex|dallas|houston/.test(hay)) boost += 0.5;
+    boost += weatherLocationScore(c, weather.hub, {
+      matched: weather.matched,
+      isProxy: weather.isProxy,
+    });
+    // Prefer mid-priced strikes (~30–70¢) for the side we'd buy
+    const side = pickHedgeSide(c, {
+      business: context?.business,
+      risks: context?.risks,
+    });
+    const sideAsk = side === "yes" ? c.yesAsk : c.noAsk;
+    boost += midStrikeScore(sideAsk);
+    if (/austin|texas/.test(loc) && /austin|texas|hurcoasttex|dallas|houston|rainaus|raindal|rainhou/.test(hay)) boost += 0.25;
     if (/heat|outdoor|temp|venue|wedding/.test(loc) && (/>\s*\d+|above|high temp|heat|maximum temperature/.test(hay))) {
       boost += 0.25;
     }
@@ -152,8 +166,18 @@ function heuristicRank(
       boost -= 0.4;
     }
     if (wantHikeHedge || /\brain\b|car wash/.test(riskText)) {
-      if (/temp|temperature|highny|lowtnyc|hightatl/.test(hay) && !(/\brain\b|precip|kxrain/.test(hay))) {
-        boost -= 0.7;
+      if (/temp|temperature|highny|lowtnyc|hightatl|minimum temperature|maximum temperature/.test(hay) && !(/\brain\b|precip|kxrain/.test(hay))) {
+        boost -= 0.85;
+      }
+    }
+    // Car washes do better when it's hot — never prefer mild/low-temp bands as hedges
+    if (/car wash|auto detail|detailing/.test(riskText)) {
+      if (/low|minimum|below|lowtnyc|<\s*\d+/.test(hay) && /temp|temperature/.test(hay)) {
+        boost -= 1.0;
+      }
+      // Temperature is not an energy/cost hedge
+      if (/energy|electric|utility|power|natural gas/.test(c.matchedRisk || "") && /temp|temperature/.test(hay)) {
+        boost -= 1.1;
       }
     }
     if (/los angeles|california/.test(loc) && /los angeles|california|lax|la\b/.test(hay)) {
@@ -340,8 +364,9 @@ Rules:
   * If hurt by FX (stronger USD / weaker foreign currency): buy NO on EURUSD/GBPUSD "above"; for USDJPY "above" buy YES (more yen per dollar = stronger USD).
   * If hurt by rising commodity prices: buy YES on oil/gold/gas "above X".
   * Never buy YES on "Fed holds rates" when the user is hurt by rates going up.
+- Prefer mid-priced contracts (yesAsk/noAsk roughly 0.30–0.70) over lottery tickets or near-certain prices.
 - Prefer hedges that cover high-severity risks first; list those markets before medium/low in the hedges array.
-- For car wash / retail / cafe / restaurant / salon / gym (cyclical consumer SMBs): STRONGLY prefer recession, unemployment (KXU3), and GDP markets for "Fewer Customers" — ahead of Fed rate markets.
+- For car wash / retail / cafe / restaurant / salon / gym (cyclical consumer SMBs): STRONGLY prefer recession, unemployment (KXU3), and GDP markets for "Recession" — ahead of Fed rate markets.
 - Prefer "Fed funds above X%" (or exact hike 25bps) over "holds rates" for floating-rate risk.
 - Never recommend "hike >25bps" / mega-hike buckets — the Fed almost always moves in 25bps steps.
 - Never recommend multi-condition combo markets (e.g. hike AND dissents).
@@ -350,6 +375,7 @@ Rules:
 - Do NOT pick multi-year markets (e.g. close in 2028–2035) when any candidate closes within ~${horizonDays ? Math.round(horizonDays * 2) : 180} days for the same risk.
 - Prefer liquid markets (higher volume / open interest) among similarly timed contracts.
 - For rain / precipitation risk, only pick markets about rain/precipitation/inches of rain — never temperature as a rain proxy.
+- For car washes: prefer rain, recession/unemployment, energy/natgas, and rates — never mild low-temperature markets (car washes do better when it is hot). Never use temperature as an energy-cost hedge.
 - For coffee / cafe / restaurant / SMB foot-traffic businesses: prefer rain, coffee, energy/natgas, fuel, food — NEVER pick Fed or election markets unless a risk is explicitly about interest rates or politics.
 - Never pick unrelated elections or geopolitics (e.g. Ukraine elections) unless a risk is explicitly political.
 - Never pick Fed / EFFR / FOMC markets for coffee, food, energy, or weather risks.

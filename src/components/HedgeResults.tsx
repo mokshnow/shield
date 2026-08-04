@@ -25,8 +25,6 @@ type Props = {
 };
 
 export function HedgeResults({ result }: Props) {
-  const riskByName = new Map(result.risks.map((r) => [r.name, r]));
-
   return (
     <section className="results" aria-live="polite">
       {result.recommendations.length === 0 ? (
@@ -36,7 +34,6 @@ export function HedgeResults({ result }: Props) {
       ) : (
         <div className="cards">
           {result.recommendations.map((rec, i) => {
-            const risk = riskByName.get(rec.matchedRisk);
             return (
               <article
                 key={rec.ticker}
@@ -57,17 +54,24 @@ export function HedgeResults({ result }: Props) {
                       <p className="explain-covers">
                         Covers <strong>{rec.matchedRisk}</strong>
                       </p>
-                      {risk?.description ? (
-                        <p className="explain-risk-desc">{risk.description}</p>
-                      ) : null}
+                      <p className="explain-why">{rec.whyHedge}</p>
                       <p className="explain-pays">{rec.paysWhen}</p>
                       {rec.caveat ? <p className="explain-caveat">{rec.caveat}</p> : null}
                     </span>
                   </span>
                 </div>
                 <h3>{shortenDisplayTitle(rec.title)}</h3>
+                <p className="hedge-summary">{rec.hedgeSummary}</p>
                 {rec.marketContext ? (
                   <p className="market-context">{rec.marketContext}</p>
+                ) : null}
+                {rec.locationNote ? (
+                  <p className="location-note">{rec.locationNote}</p>
+                ) : null}
+                {rec.horizonFit ? (
+                  <p className={`horizon-fit horizon-fit-${rec.horizonFit.status}`}>
+                    {rec.horizonFit.label}
+                  </p>
                 ) : null}
 
                 <dl className="metrics">
