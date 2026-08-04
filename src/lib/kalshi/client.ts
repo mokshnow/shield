@@ -18,7 +18,7 @@ async function getJson<T>(path: string, params?: Record<string, string | number 
 
   const response = await fetch(url.toString(), {
     headers: { Accept: "application/json" },
-    next: { revalidate: 0 },
+    cache: "no-store",
   });
 
   if (!response.ok) {
@@ -88,6 +88,51 @@ export async function fetchAllSeries(): Promise<
 export async function fetchMarket(ticker: string): Promise<KalshiMarket> {
   const data = await getJson<{ market: KalshiMarket }>(`/markets/${encodeURIComponent(ticker)}`);
   return data.market;
+}
+
+export type LiveQuote = {
+  ticker: string;
+  yesAsk: number;
+  noAsk: number;
+  yesBid: number;
+  noBid: number;
+  lastPrice: number;
+  volume: number;
+  openInterest: number;
+  closeTime: string;
+  status: string;
+};
+
+/** Fetch current quotes for tickers in parallel (used on every hedge run). */
+export async function fetchLiveQuotes(tickers: string[]): Promise<Map<string, LiveQuote>> {
+  const unique = [...new Set(tickers.filter(Boolean))];
+  const settled = await Promise.all(
+    unique.map(async (ticker) => {
+      try {
+        const m = await fetchMarket(ticker);
+        return {
+          ticker,
+          yesAsk: parseDollars(m.yes_ask_dollars),
+          noAsk: parseDollars(m.no_ask_dollars),
+          yesBid: parseDollars(m.yes_bid_dollars),
+          noBid: parseDollars(m.no_bid_dollars),
+          lastPrice: parseDollars(m.last_price_dollars),
+          volume: parseCount(m.volume_fp),
+          openInterest: parseCount(m.open_interest_fp),
+          closeTime: m.close_time,
+          status: m.status,
+        } satisfies LiveQuote;
+      } catch {
+        return null;
+      }
+    }),
+  );
+
+  const map = new Map<string, LiveQuote>();
+  for (const quote of settled) {
+    if (quote) map.set(quote.ticker, quote);
+  }
+  return map;
 }
 
 export function parseDollars(value: string | undefined | null): number {

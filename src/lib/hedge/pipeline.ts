@@ -1,7 +1,7 @@
 import { extractRisks } from "@/lib/ai/risks";
 import type { RiskExtraction } from "@/lib/ai/risks";
 import { rankHedges } from "@/lib/ai/rank";
-import { kalshiMarketUrl } from "@/lib/kalshi/client";
+import { fetchLiveQuotes, kalshiMarketUrl } from "@/lib/kalshi/client";
 import { shortenDisplayTitle } from "@/lib/kalshi/titles";
 import { retrieveMarketsForRisks } from "@/lib/markets/embed";
 import { ensureMarketIndex } from "@/lib/markets/index";
@@ -100,17 +100,30 @@ export async function runHedgePipeline(
     if (!byTicker.has(m.ticker)) byTicker.set(m.ticker, m);
   }
 
+  // Always pull live Kalshi quotes for the ranked hedges (cache is for discovery only)
+  const liveQuotes = await fetchLiveQuotes(ranked.hedges.map((h) => h.ticker));
+
   const recommendations: HedgeRecommendation[] = [];
 
   for (const hedge of ranked.hedges) {
     const market = byTicker.get(hedge.ticker);
     if (!market) continue;
 
+    const live = liveQuotes.get(hedge.ticker);
+    // Skip markets that closed or failed to quote since the last index sync
+    if (live && !/^(open|active)$/i.test(live.status)) continue;
+
+    const yesAsk = live?.yesAsk ?? market.yesAsk;
+    const noAsk = live?.noAsk ?? market.noAsk;
+    const volume = live?.volume ?? market.volume;
+    const openInterest = live?.openInterest ?? market.openInterest;
+    const closeTime = live?.closeTime ?? market.closeTime;
+
     const sized = sizeBinaryHedge({
       notional: input.notional,
       side: hedge.side,
-      yesAsk: market.yesAsk,
-      noAsk: market.noAsk,
+      yesAsk,
+      noAsk,
     });
 
     const title = shortenDisplayTitle(market.title);
@@ -136,17 +149,17 @@ export async function runHedgePipeline(
       caveat: hedge.caveat,
       matchedRisk,
       paysWhen,
-      closeTime: market.closeTime,
+      closeTime,
       contracts: sized.contracts,
       askPrice: sized.askPrice,
       estimatedCost: sized.estimatedCost,
       payoutIfWins: sized.payoutIfWins,
       netIfWins: sized.netIfWins,
       maxLoss: sized.maxLoss,
-      yesAsk: market.yesAsk,
-      noAsk: market.noAsk,
-      volume: market.volume,
-      openInterest: market.openInterest,
+      yesAsk,
+      noAsk,
+      volume,
+      openInterest,
       kalshiUrl: kalshiMarketUrl(market.ticker, market.eventTicker),
     });
   }
