@@ -3,6 +3,7 @@ import {
   horizonWindowDays,
   parseHorizonMonths,
 } from "@/lib/markets/horizon";
+import { isFoodServiceBusiness } from "@/lib/ai/risks";
 import type { Side } from "./size";
 
 type BusinessProfile = "trucking" | "carWash" | "construction" | "consumer" | "generic";
@@ -15,6 +16,7 @@ function businessProfile(business: string): BusinessProfile {
     return "construction";
   }
   if (
+    isFoodServiceBusiness(business) ||
     /salon|barber|spa|nail|gym|fitness|yoga|coffee|cafe|café|restaurant|food service|ice cream|gelato|bakery|retail|shop|store|boutique|hotel|motel|hospitality|venue|wedding/.test(
       b,
     )
@@ -77,15 +79,14 @@ export function marketMatchesRisk(input: {
 export function buildPaysWhenLine(input: {
   side: Side;
   title: string;
+  yesSubTitle?: string;
+  ticker?: string;
   matchedRisk: string;
 }): string {
-  const condition = marketOutcomePhrase(input.title);
+  const phrases = marketOutcomePhrases(input);
+  const condition = input.side === "yes" ? phrases.yes : phrases.no;
   const side = input.side.toUpperCase();
-
-  if (input.side === "yes") {
-    return `Buy ${side} — pays if ${condition}.`;
-  }
-  return `Buy ${side} — pays if ${negateOutcome(condition)}.`;
+  return `Buy ${side} — pays if ${condition}.`;
 }
 
 /**
@@ -119,7 +120,7 @@ export function buildWhyHedge(input: {
   const profile = businessProfile(biz);
   const market = classifyMarket(input.title);
   const hay = `${input.title} ${input.matchedRisk} ${input.paysWhen}`.toLowerCase();
-  const outcome = marketOutcomePhrase(input.title);
+  const outcome = marketOutcomePhrases(input).yes;
   const paysBit = input.paysWhen.replace(/^Buy\s+(YES|NO)\s*[—\-]\s*/i, "").replace(/\.$/, "").trim();
 
   if (/unemployment|u-?3|jobless/.test(hay)) {
@@ -347,7 +348,9 @@ function businessServicePhrase(business: string): string {
   if (/car wash|auto detail|detailing/.test(b)) return "services like car washes";
   if (/coffee|cafe|café/.test(b)) return "coffee shops like yours";
   if (/ice cream|gelato/.test(b)) return "ice cream";
-  if (/restaurant|diner|food service|bakery/.test(b)) return "restaurants and food spots like yours";
+  if (isFoodServiceBusiness(business) || /restaurant|diner|food service|bakery/.test(b)) {
+    return "restaurants and food spots like yours";
+  }
   if (/salon|barber|spa|nail/.test(b)) return "salons and shops like yours";
   if (/gym|fitness|yoga/.test(b)) return "gyms and fitness studios like yours";
   if (/hotel|motel|hospitality/.test(b)) return "hotels and stays like yours";
@@ -414,6 +417,108 @@ export function midStrikeScore(ask: number): number {
   return -0.45;
 }
 
+type OutcomePhraseInput = {
+  title: string;
+  yesSubTitle?: string;
+  ticker?: string;
+};
+
+function formatTemp(n: number): string {
+  return Number.isInteger(n) ? `${n}°` : `${n}°`;
+}
+
+function formatTempRange(low: number, high: number): string {
+  const fmt = (n: number) => (Number.isInteger(n) ? String(n) : String(n));
+  return `${fmt(low)}–${fmt(high)}°`;
+}
+
+function tempReadingLabel(title: string, yesSubTitle?: string): "low" | "high" {
+  const hay = `${title} ${yesSubTitle || ""}`.toLowerCase();
+  if (/high|highest|maximum/.test(hay)) return "high";
+  if (/low|lowest|minimum/.test(hay)) return "low";
+  return "low";
+}
+
+function theReading(label: "low" | "high"): string {
+  return label === "low" ? "the low" : "the high";
+}
+
+function parseTempBucket(hay: string): { low: number; high: number } | null {
+  const m =
+    hay.match(/(\d+(?:\.\d+)?)\s*(?:°\s*)?[-–]\s*(\d+(?:\.\d+)?)\s*°?/i) ||
+    hay.match(/(\d+(?:\.\d+)?)\s+to\s+(\d+(?:\.\d+)?)\s*°?/i) ||
+    hay.match(/(\d+(?:\.\d+)?)to(\d+(?:\.\d+)?)\s*°?/i);
+  if (!m) return null;
+  return { low: parseFloat(m[1]!), high: parseFloat(m[2]!) };
+}
+
+function parseWarmStrike(hay: string): number | null {
+  const m =
+    hay.match(/>\s*(\d+(?:\.\d+)?)\s*°?/i) ||
+    hay.match(/\babove\s+(\d+(?:\.\d+)?)\s*°?/i) ||
+    hay.match(/(\d+(?:\.\d+)?)\s*°?\s+or\s+above/i);
+  return m ? parseFloat(m[1]!) : null;
+}
+
+function parseColdStrike(hay: string): number | null {
+  const m =
+    hay.match(/<\s*(\d+(?:\.\d+)?)\s*°?/i) ||
+    hay.match(/\bbelow\s+(\d+(?:\.\d+)?)\s*°?/i) ||
+    hay.match(/(\d+(?:\.\d+)?)\s*°?\s+or\s+below/i);
+  return m ? parseFloat(m[1]!) : null;
+}
+
+/** Temperature markets get explicit YES/NO phrasing instead of generic negation. */
+function buildTempOutcomePhrases(input: OutcomePhraseInput): { yes: string; no: string } | null {
+  const { isTemp } = classifyMarket(input.title, input.ticker || "");
+  if (!isTemp) return null;
+
+  const hay = `${input.title} ${input.yesSubTitle || ""} ${input.ticker || ""}`;
+  const reading = theReading(tempReadingLabel(input.title, input.yesSubTitle));
+  const isBucket =
+    /-B\d/i.test(input.ticker || "") ||
+    /\d+\s*[-–to]+\s*\d+\s*°/i.test(hay) ||
+    /\d+to\d+\s*°?/i.test(hay);
+
+  if (isBucket) {
+    const bucket = parseTempBucket(hay);
+    if (bucket) {
+      const band = formatTempRange(bucket.low, bucket.high);
+      return {
+        yes: `${reading} is in the ${band} band`,
+        no: `${reading} is outside ${band}`,
+      };
+    }
+  }
+
+  const warm = parseWarmStrike(hay);
+  if (warm !== null) {
+    const strike = formatTemp(warm);
+    return {
+      yes: `${reading} is above ${strike}`,
+      no: `${reading} is ${strike} or below`,
+    };
+  }
+
+  const cold = parseColdStrike(hay);
+  if (cold !== null) {
+    const strike = formatTemp(cold);
+    return {
+      yes: `${reading} is below ${strike}`,
+      no: `${reading} is ${strike} or above`,
+    };
+  }
+
+  return null;
+}
+
+function marketOutcomePhrases(input: OutcomePhraseInput): { yes: string; no: string } {
+  const temp = buildTempOutcomePhrases(input);
+  if (temp) return temp;
+  const yes = marketOutcomePhrase(input.title);
+  return { yes, no: negateOutcome(yes) };
+}
+
 /** Turn a market title into a plain “pays if …” outcome phrase. */
 function marketOutcomePhrase(title: string): string {
   let t = title.replace(/[.?!]+$/, "").trim();
@@ -451,6 +556,21 @@ function marketOutcomePhrase(title: string): string {
 }
 
 function negateOutcome(condition: string): string {
+  const above = condition.match(/^(.+?)\s+is\s+above\s+(.+)$/i);
+  if (above) return `${above[1]} is ${above[2]} or below`;
+
+  const below = condition.match(/^(.+?)\s+is\s+below\s+(.+)$/i);
+  if (below) return `${below[1]} is ${below[2]} or above`;
+
+  const over = condition.match(/^(.+?)\s+is\s+over\s+(.+)$/i);
+  if (over) return `${over[1]} is ${over[2]} or under`;
+
+  const under = condition.match(/^(.+?)\s+is\s+under\s+(.+)$/i);
+  if (under) return `${under[1]} is ${under[2]} or over`;
+
+  const between = condition.match(/^(.+?)\s+is\s+between\s+(.+?)\s+and\s+(.+)$/i);
+  if (between) return `${between[1]} is not between ${between[2]} and ${between[3]}`;
+
   if (/\bis\s+(above|below|over|under|between)\b/i.test(condition)) {
     return condition.replace(/\bis\s+/i, "is not ");
   }

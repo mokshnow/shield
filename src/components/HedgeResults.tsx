@@ -20,6 +20,12 @@ function moneyExact(n: number): string {
   });
 }
 
+/** Market-implied probability for the outcome being bought (yesAsk or noAsk). */
+function impliedChancePercent(side: "yes" | "no", yesAsk: number, noAsk: number): number {
+  const price = side === "yes" ? yesAsk : noAsk;
+  return Math.round(price * 100);
+}
+
 type Props = {
   result: HedgeResponse;
 };
@@ -42,23 +48,28 @@ export function HedgeResults({ result }: Props) {
               >
                 <div className="card-top">
                   <span className="category">{rec.category}</span>
-                  <span className="why-hedge">
-                    <button
-                      type="button"
-                      className="why-hedge-trigger"
-                      aria-describedby={`why-${rec.ticker}`}
-                    >
-                      Why This Hedge
-                    </button>
-                    <span id={`why-${rec.ticker}`} className="explain-card" role="tooltip">
-                      <p className="explain-covers">
-                        Covers <strong>{rec.matchedRisk}</strong>
-                      </p>
-                      <p className="explain-why">{rec.whyHedge}</p>
-                      <p className="explain-pays">{rec.paysWhen}</p>
-                      {rec.caveat ? <p className="explain-caveat">{rec.caveat}</p> : null}
+                  <div className="card-top-right">
+                    <span className="why-hedge">
+                      <button
+                        type="button"
+                        className="why-hedge-trigger"
+                        aria-describedby={`why-${rec.ticker}`}
+                      >
+                        Why This Hedge
+                      </button>
+                      <span id={`why-${rec.ticker}`} className="explain-card" role="tooltip">
+                        <p className="explain-covers">
+                          Covers <strong>{rec.matchedRisk}</strong>
+                        </p>
+                        <p className="explain-why">{rec.whyHedge}</p>
+                        <p className="explain-pays">{rec.paysWhen}</p>
+                        {rec.caveat ? <p className="explain-caveat">{rec.caveat}</p> : null}
+                      </span>
                     </span>
-                  </span>
+                    <span className="card-chance" aria-label="Market-implied probability">
+                      {impliedChancePercent(rec.side, rec.yesAsk, rec.noAsk)}% Chance
+                    </span>
+                  </div>
                 </div>
                 <h3>{shortenDisplayTitle(rec.title)}</h3>
                 <p className="hedge-summary">{rec.hedgeSummary}</p>

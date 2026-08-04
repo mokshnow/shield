@@ -162,19 +162,54 @@ export function simplifyRiskName(name: string, location?: string): string {
   return titleCaseRisk(n);
 }
 
+/** Demo / LOB families for ensure-* injection and tailored descriptions. */
+type LobProfile =
+  | "trucking"
+  | "carWash"
+  | "iceCream"
+  | "cafe"
+  | "restaurant"
+  | "construction"
+  | "consumer";
+
 /** How recession / demand risks show up for this business. */
 type DemandProfile = "consumer" | "trucking" | "carWash" | "construction" | "generic";
 
-function demandProfile(business: string, location?: string): DemandProfile {
+/** QSR chains, food brands, and generic food-service keywords — not an exhaustive brand list. */
+const FOOD_SERVICE_RE =
+  /restaurant|food service|diner|bistro|eatery|catering|food truck|qsr|fast food|fast casual|quick service|mexican grill|pizzeria|taqueria|grill|kitchen|bakery|pizza|burger|taco|burrito|sandwich|deli|takeout|take-out|drive[\s-]thru|drive[\s-]through|dining|wings|sushi|ramen|noodle|steakhouse|steak house|bbq|barbecue|seafood|chipotle|mcdonald|starbucks|wendy|taco bell|subway|panera|dunkin|domino|papa john|burger king|sonic|arbys|popeyes|culver|in-n-out|five guys|shake shack|sweetgreen|cava|qdoba|pizza hut|kfc|chick-fil-a|chick fil a|panda express|olive garden|applebee|ihop|denny|buffalo wild|wingstop|jersey mike|firehouse subs|potbelly|noodles|cmg|qsr chain/i;
+
+export function isFoodServiceBusiness(business: string, location?: string): boolean {
+  return FOOD_SERVICE_RE.test(`${business} ${location || ""}`.toLowerCase());
+}
+
+function lobProfile(business: string, location?: string): LobProfile | null {
   const text = `${business} ${location || ""}`.toLowerCase();
   if (/truck|fleet|freight|logistics|hauling|courier|delivery fleet/.test(text)) {
     return "trucking";
   }
   if (/car wash|auto detail|detailing/.test(text)) return "carWash";
+  if (/ice cream|gelato|soft serve|frozen yogurt|froyo/.test(text)) return "iceCream";
+  if (/coffee|cafe|café|espresso|roaster|starbucks|dunkin|peet|blue bottle|coffee shop/.test(text)) {
+    return "cafe";
+  }
+  if (isFoodServiceBusiness(business, location)) return "restaurant";
   if (/construction|contractor|roofing|landscap|lawn care|plumb|hvac install/.test(text)) {
     return "construction";
   }
   if (isConsumerCyclicalBusiness(business, location)) return "consumer";
+  return null;
+}
+
+function demandProfile(business: string, location?: string): DemandProfile {
+  const lob = lobProfile(business, location);
+  if (lob === "trucking") return "trucking";
+  if (lob === "carWash") return "carWash";
+  if (lob === "construction") return "construction";
+  if (lob === "restaurant" || lob === "cafe" || isFoodServiceBusiness(business, location)) {
+    return "consumer";
+  }
+  if (lob) return "consumer";
   return "generic";
 }
 
@@ -207,6 +242,13 @@ function descriptionMismatchesBusiness(description: string, business: string): b
   }
   if (profile === "carWash" && /fewer customers/.test(d)) return true;
   if (profile === "construction" && /fewer customers/.test(d)) return true;
+  if (
+    (profile === "consumer" || isFoodServiceBusiness(business)) &&
+    /lower demand/.test(d) &&
+    !/fewer customers|fewer (?:car )?washes|fewer jobs|less freight/.test(d)
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -350,45 +392,214 @@ function simplifyRiskDescription(
 
 /** Retail / discretionary SMBs hurt when consumers pull back. */
 export function isConsumerCyclicalBusiness(business: string, location?: string): boolean {
+  if (isFoodServiceBusiness(business, location)) return true;
   const text = `${business} ${location || ""}`.toLowerCase();
   return /car wash|auto detail|detailing|laundry|dry clean|salon|barbershop|spa|nail|gym|fitness|yoga|coffee|cafe|café|restaurant|food service|ice cream|gelato|bakery|brewery|bar|pub|retail|shop|store|boutique|hotel|motel|tourism|hospitality|venue|wedding|cinema|theater|entertainment|bowling|arcade|pet groom|dog wash|landscap|lawn care|florist|gift shop/.test(
     text,
   );
 }
 
+/** Fleet / freight operators — diesel, freight demand, route weather. */
+export function isTruckingBusiness(business: string, location?: string): boolean {
+  return lobProfile(business, location) === "trucking";
+}
+
 const DEMAND_SEARCH_QUERY =
   "recession KXRECSSNBER KXNBERRECESSQ unemployment KXU3 KXU3MAX GDP KXGDP consumer demand retail sales KXRETAIL fewer customers";
 
+const DIESEL_SEARCH_QUERY =
+  "diesel KXDIESEL KXDIESELW KXAAAGAS KXAAAGASW gasoline fuel gas price";
+
+const COFFEE_SEARCH_QUERY = "coffee KXCOFFEEMON coffee bean price";
+
+const FOOD_SEARCH_QUERY = "dairy milk food grocery coffee corn";
+
+const ENERGY_SEARCH_QUERY =
+  "natural gas KXNATGASMON energy oil Brent WTI electricity utility power";
+
+const INTEREST_RATE_SEARCH_QUERY =
+  "Fed rate hike FOMC decision KXFEDDECISION FEDHIKE EFFR federal funds interest rates meeting floating mortgage";
+
+const MAX_RISKS = 6;
+
+function riskHay(r: RiskFactor): string {
+  return `${r.name} ${r.hurtIf} ${r.searchQuery} ${r.description}`;
+}
+
 function hasDemandRisk(risks: RiskFactor[]): boolean {
   return risks.some((r) =>
-    /fewer customers|unemployment|recession|demand|consumer|retail sales|cyclical/i.test(
-      `${r.name} ${r.hurtIf} ${r.searchQuery} ${r.description}`,
+    /fewer customers|unemployment|recession|demand|consumer|retail sales|cyclical|freight/i.test(
+      riskHay(r),
     ),
   );
 }
 
-function ensureConsumerDemandRisk(
-  data: RiskExtraction,
+function hasFuelOrDieselRisk(risks: RiskFactor[]): boolean {
+  return risks.some((r) =>
+    /diesel|fuel prices|fuel costs|gas prices|gasoline|oil prices|brent|wti|crude/i.test(riskHay(r)),
+  );
+}
+
+function hasRainRisk(risks: RiskFactor[]): boolean {
+  return risks.some((r) =>
+    /heavy rain|rainfall|\brain\b|snow|precip|inclement/i.test(riskHay(r)),
+  );
+}
+
+function hasRainOrWeatherRisk(risks: RiskFactor[]): boolean {
+  return risks.some((r) =>
+    /rain|snow|weather|storm|hurricane|precip|inclement|cold weather|hot weather|heat/i.test(
+      riskHay(r),
+    ),
+  );
+}
+
+function hasColdWeatherRisk(risks: RiskFactor[]): boolean {
+  return risks.some((r) => /cold weather|freezing|low temp|below.*(?:55|60)/i.test(riskHay(r)));
+}
+
+function hasHotWeatherRisk(risks: RiskFactor[]): boolean {
+  return risks.some((r) => /hot weather|heat wave|extreme heat|high temp/i.test(riskHay(r)));
+}
+
+function hasCoffeeRisk(risks: RiskFactor[]): boolean {
+  return risks.some((r) => /coffee|bean|espresso|roast/i.test(riskHay(r)));
+}
+
+function hasFoodCostRisk(risks: RiskFactor[]): boolean {
+  return risks.some((r) =>
+    /food costs?|dairy|milk|grocery|supply cost|ingredient/i.test(riskHay(r)),
+  );
+}
+
+function hasEnergyRisk(risks: RiskFactor[]): boolean {
+  return risks.some((r) =>
+    /energy|electric|utility|power|natural gas|natgas/i.test(riskHay(r)),
+  );
+}
+
+function hasInterestRateRisk(risks: RiskFactor[]): boolean {
+  return risks.some((r) =>
+    /interest rate|fed rate|fed hike|fomc|effr|floating|mortgage|loan rate/i.test(riskHay(r)),
+  );
+}
+
+function makeRecessionRisk(business: string, location?: string): RiskFactor {
+  return {
+    name: "Recession",
+    description:
+      defaultDescriptionForRisk("Recession", business, location) ||
+      "Economic slowdown leads to lower demand.",
+    hurtIf: "recession, rising unemployment, or weak demand",
+    searchQuery: DEMAND_SEARCH_QUERY,
+    severity: "high",
+  };
+}
+
+function makeHeavyRainRisk(business: string, location?: string): RiskFactor {
+  const { hub } = resolveWeatherHub(location, business);
+  return {
+    name: "Heavy Rain",
+    description:
+      defaultDescriptionForRisk("Heavy Rain", business, location) ||
+      "Rain and snow disrupt day-to-day operations.",
+    hurtIf: "heavy rain or bad weather",
+    searchQuery: hub.rainKeywords,
+    severity: "high",
+  };
+}
+
+function makeColdWeatherRisk(business: string, location?: string): RiskFactor {
+  const { hub } = resolveWeatherHub(location, business);
+  const tempKeys = hub.tempSeries.length
+    ? hub.tempSeries.join(" ")
+    : "KXLOWTNYC LOWLAX low temperature";
+  return {
+    name: "Cold Weather",
+    description:
+      defaultDescriptionForRisk("Cold Weather", business, location) ||
+      "Cold weather disrupts operations.",
+    hurtIf: "temperatures stay cold or drop",
+    searchQuery: `low temperature minimum cold below under <55 <60 or below ${tempKeys} ${hub.cityLabel}`,
+    severity: "high",
+  };
+}
+
+function makeHotWeatherRisk(business: string, location?: string): RiskFactor {
+  const { hub } = resolveWeatherHub(location, business);
+  const tempKeys = hub.tempSeries.length ? hub.tempSeries.join(" ") : "KXHIGHNY high temperature";
+  return {
+    name: "Hot Weather",
+    description:
+      defaultDescriptionForRisk("Hot Weather", business, location) ||
+      "Extreme heat disrupts operations.",
+    hurtIf: "temperatures stay hot or rise",
+    searchQuery: `high temperature heat maximum above over KXHIGHNY ${tempKeys} ${hub.cityLabel}`,
+    severity: "high",
+  };
+}
+
+function makeDieselRisk(business: string, location?: string): RiskFactor {
+  return {
+    name: "Diesel Prices Rise",
+    description:
+      defaultDescriptionForRisk("Diesel Prices Rise", business, location) ||
+      "Higher fuel costs squeeze freight margins.",
+    hurtIf: "diesel or fuel prices rise",
+    searchQuery: DIESEL_SEARCH_QUERY,
+    severity: "high",
+  };
+}
+
+function makeCoffeeRisk(business: string, location?: string): RiskFactor {
+  return {
+    name: "Coffee Bean Prices Rise",
+    description:
+      defaultDescriptionForRisk("Coffee Bean Prices Rise", business, location) ||
+      "Higher bean costs squeeze margins.",
+    hurtIf: "coffee commodity prices rise",
+    searchQuery: COFFEE_SEARCH_QUERY,
+    severity: "high",
+  };
+}
+
+function makeFoodCostRisk(
   business: string,
   location?: string,
-): RiskExtraction {
-  if (!isConsumerCyclicalBusiness(business, location) || hasDemandRisk(data.risks)) {
-    return data;
-  }
+  severity: "high" | "medium" = "medium",
+): RiskFactor {
   return {
-    ...data,
-    risks: [
-      {
-        name: "Recession",
-        description:
-          defaultDescriptionForRisk("Recession", business, location) ||
-          "Economic slowdown leads to lower demand.",
-        hurtIf: "recession, rising unemployment, or weak consumer spending",
-        searchQuery: DEMAND_SEARCH_QUERY,
-        severity: "high" as const,
-      },
-      ...data.risks,
-    ].slice(0, 6),
+    name: "Food Costs Rise",
+    description:
+      defaultDescriptionForRisk("Food Costs Rise", business, location) ||
+      "Food and supply costs go up.",
+    hurtIf: "food or dairy prices rise",
+    searchQuery: FOOD_SEARCH_QUERY,
+    severity,
+  };
+}
+
+function makeEnergyRisk(business: string, location?: string): RiskFactor {
+  return {
+    name: "Energy Costs Rise",
+    description:
+      defaultDescriptionForRisk("Energy Costs Rise", business, location) ||
+      "Higher power and gas bills cut into profit.",
+    hurtIf: "energy, electricity, or natural gas prices rise",
+    searchQuery: ENERGY_SEARCH_QUERY,
+    severity: "medium",
+  };
+}
+
+function makeInterestRateRisk(business: string, location?: string): RiskFactor {
+  return {
+    name: "Interest Rates Rise",
+    description:
+      defaultDescriptionForRisk("Interest Rates Rise", business, location) ||
+      "Floating mortgage or loan payments go up.",
+    hurtIf: "Fed rate hike or higher floating interest payments",
+    searchQuery: INTEREST_RATE_SEARCH_QUERY,
+    severity: "medium",
   };
 }
 
@@ -402,6 +613,139 @@ function sortRisksBySeverity(risks: RiskFactor[]): RiskFactor[] {
   return [...risks].sort(
     (a, b) => (SEVERITY_ORDER[a.severity] ?? 9) - (SEVERITY_ORDER[b.severity] ?? 9),
   );
+}
+
+function mergeInjectedRisks(
+  data: RiskExtraction,
+  injections: RiskFactor[],
+  postProcess?: (risks: RiskFactor[]) => RiskFactor[],
+): RiskExtraction {
+  if (injections.length === 0 && !postProcess) return data;
+  let risks = [...injections, ...data.risks];
+  if (postProcess) risks = postProcess(risks);
+  const seen = new Set<string>();
+  risks = sortRisksBySeverity(risks).filter((r) => {
+    const key = r.name.toLowerCase();
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  return {
+    ...data,
+    risks: risks.slice(0, MAX_RISKS),
+  };
+}
+
+function ensureConsumerDemandRisk(
+  data: RiskExtraction,
+  business: string,
+  location?: string,
+): RiskExtraction {
+  if (!isConsumerCyclicalBusiness(business, location) || hasDemandRisk(data.risks)) {
+    return data;
+  }
+  return mergeInjectedRisks(data, [makeRecessionRisk(business, location)]);
+}
+
+/** Restaurants, QSR chains, and named food brands — food costs, walk-in weather, recession. */
+function ensureFoodServiceRisks(
+  data: RiskExtraction,
+  business: string,
+  location?: string,
+): RiskExtraction {
+  if (!isFoodServiceBusiness(business, location)) return data;
+  const lob = lobProfile(business, location);
+  if (lob === "cafe" || lob === "iceCream") return data;
+
+  const injections: RiskFactor[] = [];
+  if (!hasFoodCostRisk(data.risks)) {
+    injections.push(makeFoodCostRisk(business, location, "high"));
+  }
+  if (!hasDemandRisk(data.risks)) {
+    injections.push(makeRecessionRisk(business, location));
+  }
+  if (!hasRainRisk(data.risks)) {
+    injections.push(makeHeavyRainRisk(business, location));
+  }
+  if (!hasEnergyRisk(data.risks)) {
+    injections.push(makeEnergyRisk(business, location));
+  }
+  if (!hasInterestRateRisk(data.risks)) {
+    injections.push(makeInterestRateRisk(business, location));
+  }
+  return mergeInjectedRisks(data, injections);
+}
+
+/** Per-LOB injection — only adds missing high-value risks; never wipes good AI output. */
+function ensureLobExposureRisks(
+  data: RiskExtraction,
+  business: string,
+  location?: string,
+): RiskExtraction {
+  const profile = lobProfile(business, location);
+  if (!profile) return data;
+
+  const injections: RiskFactor[] = [];
+
+  switch (profile) {
+    case "trucking":
+      if (!hasFuelOrDieselRisk(data.risks)) injections.push(makeDieselRisk(business, location));
+      if (!hasDemandRisk(data.risks)) injections.push(makeRecessionRisk(business, location));
+      if (!hasRainRisk(data.risks)) injections.push(makeHeavyRainRisk(business, location));
+      if (!hasInterestRateRisk(data.risks)) {
+        injections.push(makeInterestRateRisk(business, location));
+      }
+      return mergeInjectedRisks(data, injections, (risks) =>
+        hasFuelOrDieselRisk(risks)
+          ? risks.filter((r) => !/^energy costs rise$/i.test(r.name.trim()))
+          : risks,
+      );
+
+    case "carWash":
+      // Rain cuts washes — not cold temps as the primary weather risk
+      if (!hasRainRisk(data.risks)) injections.push(makeHeavyRainRisk(business, location));
+      if (!hasEnergyRisk(data.risks)) injections.push(makeEnergyRisk(business, location));
+      if (!hasInterestRateRisk(data.risks)) {
+        injections.push(makeInterestRateRisk(business, location));
+      }
+      break;
+
+    case "iceCream":
+      if (!hasColdWeatherRisk(data.risks)) injections.push(makeColdWeatherRisk(business, location));
+      if (!hasFoodCostRisk(data.risks)) injections.push(makeFoodCostRisk(business, location, "high"));
+      if (!hasEnergyRisk(data.risks)) injections.push(makeEnergyRisk(business, location));
+      break;
+
+    case "cafe":
+      if (!hasCoffeeRisk(data.risks)) injections.push(makeCoffeeRisk(business, location));
+      if (!hasFoodCostRisk(data.risks)) injections.push(makeFoodCostRisk(business, location));
+      if (!hasRainRisk(data.risks)) injections.push(makeHeavyRainRisk(business, location));
+      if (!hasEnergyRisk(data.risks)) injections.push(makeEnergyRisk(business, location));
+      if (!hasInterestRateRisk(data.risks)) {
+        injections.push(makeInterestRateRisk(business, location));
+      }
+      break;
+
+    case "restaurant":
+      // Handled by ensureFoodServiceRisks — keep profile for demand descriptions
+      break;
+
+    case "construction":
+      if (!hasRainRisk(data.risks)) injections.push(makeHeavyRainRisk(business, location));
+      if (!hasHotWeatherRisk(data.risks)) injections.push(makeHotWeatherRisk(business, location));
+      if (!hasDemandRisk(data.risks)) injections.push(makeRecessionRisk(business, location));
+      if (!hasFuelOrDieselRisk(data.risks)) injections.push(makeDieselRisk(business, location));
+      break;
+
+    case "consumer":
+      if (!hasRainRisk(data.risks)) injections.push(makeHeavyRainRisk(business, location));
+      if (!hasInterestRateRisk(data.risks)) {
+        injections.push(makeInterestRateRisk(business, location));
+      }
+      break;
+  }
+
+  return mergeInjectedRisks(data, injections);
 }
 
 function normalizeRiskExtraction(
@@ -421,16 +765,14 @@ function normalizeRiskExtraction(
       }),
     })),
   };
-  const withDemand = ensureConsumerDemandRisk(
-    normalized,
-    business || data.businessSummary || "",
-    location,
-  );
   const biz = business || data.businessSummary || "";
+  const withDemand = ensureConsumerDemandRisk(normalized, biz, location);
+  const withFood = ensureFoodServiceRisks(withDemand, biz, location);
+  const withLob = ensureLobExposureRisks(withFood, biz, location);
   return {
-    ...withDemand,
+    ...withLob,
     risks: sortRisksBySeverity(
-      withDemand.risks.map((r) => ({
+      withLob.risks.map((r) => ({
         ...r,
         description: simplifyRiskDescription(r.description, {
           name: r.name,
@@ -438,7 +780,7 @@ function normalizeRiskExtraction(
           location,
         }),
       })),
-    ),
+    ).slice(0, MAX_RISKS),
   };
 }
 
@@ -450,17 +792,18 @@ function heuristicRisks(input: {
   const risks: RiskExtraction["risks"] = [];
 
   if (
-    /weather|heat|cold|rain|storm|hurricane|outdoor|venue|farm|agricultur|construction|hotel|tourism|wedding|ice cream|scoop|parlor|food service|restaurant|coffee|cafe|café|car wash|laundry|salon|gym|retail/.test(
+    /weather|heat|cold|rain|storm|hurricane|outdoor|venue|farm|agricultur|construction|hotel|tourism|wedding|ice cream|scoop|parlor|food service|restaurant|coffee|cafe|café|car wash|laundry|salon|gym|retail|truck|fleet|freight|logistics|hauling|courier/.test(
       text,
-    )
+    ) ||
+    isFoodServiceBusiness(input.business, input.location)
   ) {
     const loc = input.location || "";
     const coldSensitive = /ice cream|gelato|soft serve|outdoor|patio|beach|pool|scoop|parlor/.test(text);
     const heatSensitive = /outdoor|venue|wedding|farm|agricultur|construction|heat|patio|pool|beach/.test(text);
     const rainSensitive =
-      /rain|truck|fleet|freight|logistics|car wash|precip|coffee|cafe|café|restaurant|laundry|salon|gym|retail|hotel|tourism|venue|wedding|outdoor/.test(
+      /rain|truck|fleet|freight|logistics|car wash|precip|coffee|cafe|café|restaurant|laundry|salon|gym|retail|hotel|tourism|venue|wedding|outdoor|ice cream|gelato|construction|contractor|roofing|landscap/.test(
         text,
-      );
+      ) || isFoodServiceBusiness(input.business, input.location);
     if (coldSensitive) {
       const { hub } = resolveWeatherHub(input.location, input.business);
       const tempKeys = hub.tempSeries.length
@@ -511,67 +854,50 @@ function heuristicRisks(input: {
   }
 
   if (/coffee|cafe|café/.test(text)) {
-    risks.push({
-      name: "Coffee Bean Prices Rise",
-      description: "Higher bean costs squeeze margins.",
-      hurtIf: "coffee commodity prices rise",
-      searchQuery: "coffee KXCOFFEEMON coffee bean price",
-      severity: "high",
-    });
-    risks.push({
-      name: "Food Costs Rise",
-      description: "Milk and food inputs get more expensive.",
-      hurtIf: "food or dairy prices rise",
-      searchQuery: "dairy milk food grocery coffee corn",
-      severity: "medium",
-    });
+    risks.push(makeCoffeeRisk(input.business, input.location));
+    risks.push(makeFoodCostRisk(input.business, input.location));
+  }
+
+  if (/ice cream|gelato|soft serve|frozen yogurt|froyo/.test(text)) {
+    risks.push(makeFoodCostRisk(input.business, input.location, "high"));
+  }
+
+  if (/restaurant|food service|diner|bistro|eatery|catering/.test(text) || isFoodServiceBusiness(input.business, input.location)) {
+    risks.push(makeFoodCostRisk(input.business, input.location, "high"));
   }
 
   // Utilities / HVAC / equipment — cafes, restaurants, car washes, cold storage, etc.
+  // Trucking gets diesel via ensureTruckingExposureRisks, not generic energy.
   if (
-    /coffee|cafe|café|restaurant|food service|ice cream|gelato|car wash|laundry|hotel|motel|gym|warehouse|cold storage|refrigerat|bakery|brewery|manufactur|data center|truck|fleet/.test(
+    !isTruckingBusiness(input.business, input.location) &&
+    (/coffee|cafe|café|restaurant|food service|ice cream|gelato|car wash|laundry|hotel|motel|gym|warehouse|cold storage|refrigerat|bakery|brewery|manufactur|data center/.test(
       text,
     ) ||
-    /energy|electric|utility|power bill|hvac|heating|cooling/.test(text)
+      isFoodServiceBusiness(input.business, input.location) ||
+      /energy|electric|utility|power bill|hvac|heating|cooling/.test(text))
   ) {
-    risks.push({
-      name: "Energy Costs Rise",
-      description: "Higher power and gas bills cut into profit.",
-      hurtIf: "energy, electricity, or natural gas prices rise",
-      searchQuery: "natural gas KXNATGASMON energy oil Brent WTI electricity utility power",
-      severity: "medium",
-    });
+    risks.push(makeEnergyRisk(input.business, input.location));
   }
 
-  if (risks.length === 0 || isConsumerCyclicalBusiness(input.business, input.location)) {
-    risks.push({
-      name: "Recession",
-      description:
-        defaultDescriptionForRisk("Recession", input.business, input.location) ||
-        "Economic slowdown leads to lower demand.",
-      hurtIf: "recession, rising unemployment, or weak consumer spending",
-      searchQuery: DEMAND_SEARCH_QUERY,
-      severity: "high",
-    });
+  if (
+    risks.length === 0 ||
+    isConsumerCyclicalBusiness(input.business, input.location) ||
+    isTruckingBusiness(input.business, input.location)
+  ) {
+    risks.push(makeRecessionRisk(input.business, input.location));
   }
 
   // Most brick-and-mortar SMBs carry a mortgage or floating-rate loan
   const smbWithDebt =
-    /coffee|cafe|café|restaurant|food service|ice cream|gelato|car wash|laundry|hotel|motel|gym|bakery|brewery|retail|shop|store|salon|barbershop|bar|pub|venue|wedding|warehouse|office|clinic|dental|truck|fleet|manufactur/.test(
+    /coffee|cafe|café|restaurant|food service|ice cream|gelato|car wash|laundry|hotel|motel|gym|bakery|brewery|retail|shop|store|salon|barbershop|bar|pub|venue|wedding|warehouse|office|clinic|dental|truck|fleet|manufactur|construction|contractor|chipotle|mcdonald|starbucks|pizza|burger|qsr|fast food/.test(
       text,
-    );
+    ) ||
+    isFoodServiceBusiness(input.business, input.location);
   if (
     smbWithDebt ||
     /rate|mortgage|loan|credit|bank|financ|housing|real estate|interest|fed hike|floating/.test(text)
   ) {
-    risks.push({
-      name: "Interest Rates Rise",
-      description: "Floating mortgage or loan payments go up.",
-      hurtIf: "Fed rate hike or higher floating interest payments",
-      searchQuery:
-        "Fed rate hike FOMC decision KXFEDDECISION FEDHIKE EFFR federal funds interest rates meeting floating mortgage",
-      severity: "medium",
-    });
+    risks.push(makeInterestRateRisk(input.business, input.location));
   }
 
   if (
@@ -649,15 +975,7 @@ function heuristicRisks(input: {
   }
 
   if (risks.length === 0) {
-    risks.push({
-      name: "Recession",
-      description:
-        defaultDescriptionForRisk("Recession", input.business, input.location) ||
-        "Economic slowdown leads to lower demand.",
-      hurtIf: "recession, rising unemployment, or weak consumer spending",
-      searchQuery: DEMAND_SEARCH_QUERY,
-      severity: "high",
-    });
+    risks.push(makeRecessionRisk(input.business, input.location));
   }
 
   return normalizeRiskExtraction(
@@ -700,6 +1018,46 @@ For cafes, restaurants, car washes, ice cream, retail shops, salons, gyms, outdo
 - Include weather risks that fit THIS business (Cold Weather if cold cuts visits, Heavy Rain if rain cuts visits, Hot Weather if heat hurts). searchQuery must match the risk: Cold → low/min temp below-X markets; Rain → rain series; Hot → high temp.
 - Also prioritize key inputs, energy/utilities, and Interest Rates Rise when relevant.
 - Do NOT invent election risks unless politics is mentioned. Fed markets belong only under an Interest Rates risk.
+
+For trucking, fleet, freight, logistics, hauling, and courier businesses:
+- ALWAYS include "Diesel Prices Rise" (high) — NOT generic "Energy Costs Rise". searchQuery: diesel KXDIESEL KXAAAGAS fuel gas.
+- ALWAYS include "Recession" (high) — freight demand drops in slowdowns.
+- ALWAYS include "Heavy Rain" (high) — rain/snow slow routes.
+- Include Interest Rates Rise when fleet debt / equipment loans apply.
+
+For car wash and auto detailing:
+- ALWAYS include "Heavy Rain" (high) — rain means fewer washes. Do NOT use Cold Weather as the primary weather risk.
+- ALWAYS include "Recession" (high).
+- Include Energy Costs Rise and Interest Rates Rise when relevant.
+
+For ice cream, gelato, and frozen dessert shops:
+- ALWAYS include "Cold Weather" (high) — cold cuts walk-in traffic.
+- ALWAYS include "Recession" (high).
+- ALWAYS include "Food Costs Rise" (high) — dairy and ingredients.
+- Include Energy Costs Rise for refrigeration/freezers.
+
+For restaurants, diners, food service, catering, QSR chains, and named food brands (Chipotle, McDonald's, Starbucks, pizza, burger, taco, etc.):
+- Treat ANY restaurant chain or food brand as food service even if the name alone doesn't say "restaurant".
+- ALWAYS include "Food Costs Rise" (high).
+- ALWAYS include "Recession" (high) — description: "Economic slowdown leads to fewer customers." (NOT generic "lower demand")
+- ALWAYS include "Heavy Rain" (high) when walk-in traffic matters.
+- Include Energy Costs Rise and Interest Rates Rise when relevant.
+
+For cafes, coffee shops, and roasters:
+- ALWAYS include "Coffee Bean Prices Rise" (high).
+- ALWAYS include "Recession" (high) and "Heavy Rain" (high).
+- Include Food Costs Rise, Energy Costs Rise, and Interest Rates Rise when relevant.
+
+For construction, contractors, roofing, landscaping, and outdoor trades:
+- ALWAYS include "Heavy Rain" (high) — delays jobs.
+- ALWAYS include "Hot Weather" (high) — slows outdoor work.
+- ALWAYS include "Recession" (high) — fewer jobs in slowdowns.
+- Include fuel/diesel when equipment-heavy.
+
+For retail shops, salons, gyms, hotels, and other discretionary consumer businesses:
+- ALWAYS include "Recession" (high).
+- Include Heavy Rain when walk-in traffic matters.
+- Include Interest Rates Rise for brick-and-mortar with debt.
 
 Return 3–6 major risks. List high-severity risks first, then medium, then low. Prefer complete coverage of the important exposures over a short partial list.
 Avoid sports/entertainment markets unless clearly relevant.
@@ -766,7 +1124,7 @@ Dollars to protect: $${input.notional}`;
         {
           role: "system",
           content:
-            "For ANY business, return JSON with major hedgeable risks. Use short plain descriptions tailored to THIS business — how each risk actually hurts them. Never corporate or AI tone. For consumer SMBs always include Recession. Risk names like Energy Costs Rise, Heavy Rain, Recession.",
+            "For ANY business, return JSON with major hedgeable risks. Use short plain descriptions tailored to THIS business. Never corporate or AI tone. Named food brands and QSR chains (Chipotle, McDonald's, Starbucks, etc.) are food service — require Food Costs Rise, Recession, Heavy Rain. Follow per-industry ALWAYS-include rules in the user prompt.",
         },
         { role: "user", content: prompt },
       ],

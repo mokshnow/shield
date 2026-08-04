@@ -376,9 +376,25 @@ body::before {
   color: var(--muted);
 }
 
+.card-top-right {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  flex-shrink: 0;
+  gap: 0.22rem;
+}
+
 .why-hedge {
   position: relative;
   flex-shrink: 0;
+}
+
+.card-chance {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--fog);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
 }
 
 .why-hedge-trigger {

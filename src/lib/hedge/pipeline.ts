@@ -253,6 +253,8 @@ export async function runHedgePipeline(
     const paysWhen = buildPaysWhenLine({
       side: hedge.side,
       title,
+      yesSubTitle: market.yesSubTitle,
+      ticker: market.ticker,
       matchedRisk,
     });
     const hedgeSummary = buildHedgeSummary({ matchedRisk, paysWhen });
