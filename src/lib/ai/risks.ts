@@ -1,6 +1,14 @@
 import { z } from "zod";
-import { getChatModel, getOpenAI, hasLlmKey } from "./client";
+import {
+  findEnterpriseProfile,
+  genericEnterpriseRiskSeeds,
+  isEnterpriseBusiness,
+  resolveAppMode,
+  seedsToRiskFactors,
+  type AppMode,
+} from "@/lib/enterprise/profiles";
 import { hubHasRainSeries, resolveWeatherHub } from "@/lib/markets/locations";
+import { getChatModel, getOpenAI, hasLlmKey } from "./client";
 
 export const RiskFactorSchema = z.object({
   name: z.string(),
@@ -258,6 +266,32 @@ function descriptionMismatchesBusiness(description: string, business: string): b
  */
 function defaultDescriptionForRisk(name: string, business?: string, location?: string): string | null {
   const n = name.toLowerCase();
+  const ent = findEnterpriseProfile(business || "", location);
+  if (ent) {
+    const seed = ent.risks.find((r) => r.name.toLowerCase() === n || n.includes(r.name.toLowerCase().split(" ")[0]));
+    if (seed && /recession|dollar|interest|trade|tariff|energy|unemployment|antitrust/i.test(n)) {
+      const exact = ent.risks.find((r) => r.name.toLowerCase() === name.toLowerCase());
+      if (exact) return exact.description;
+    }
+    if (/recession|fewer customers|unemployment|demand/.test(n)) {
+      if (ent.id === "apple") return "Consumer demand softens and iPhone and services growth slows.";
+      if (ent.id === "microsoft") return "IT budgets freeze and cloud and software deal cycles slow.";
+      if (ent.id === "salesforce") return "Enterprise software budgets shrink and seat expansions stall.";
+    }
+    if (/dollar|fx|currency|euro|yen/.test(n)) {
+      return "FX moves compress overseas revenue when converted to USD.";
+    }
+    if (/interest|fed rate|rates? rise/.test(n)) {
+      return "Higher rates raise financing costs and pressure valuations.";
+    }
+    if (/tariff|trade|china|antitrust|regulation/.test(n)) {
+      return "Trade or regulatory friction raises costs and constrains growth.";
+    }
+    if (/energy|electric|utility|natural gas/.test(n)) {
+      return "Higher power costs lift operating and datacenter spend.";
+    }
+  }
+
   const profile = demandProfile(business || "", location);
 
   if (/rain|snow|inclement|bad weather|precip/.test(n)) {
@@ -482,6 +516,56 @@ function hasInterestRateRisk(risks: RiskFactor[]): boolean {
   return risks.some((r) =>
     /interest rate|fed rate|fed hike|fomc|effr|floating|mortgage|loan rate/i.test(riskHay(r)),
   );
+}
+
+function hasFxRisk(risks: RiskFactor[]): boolean {
+  return risks.some((r) =>
+    /dollar|fx|currency|euro|yen|pound|exchange|eurusd|usdjpy/i.test(riskHay(r)),
+  );
+}
+
+function hasTradeOrRegulationRisk(risks: RiskFactor[]): boolean {
+  return risks.some((r) =>
+    /tariff|trade|china|antitrust|regulation|geopolitic|export control/i.test(riskHay(r)),
+  );
+}
+
+function stripSmbWeatherRisks(risks: RiskFactor[]): RiskFactor[] {
+  return risks.filter(
+    (r) =>
+      !/^(heavy rain|cold weather|hot weather|bad weather|inclement weather)\b/i.test(
+        r.name.trim(),
+      ),
+  );
+}
+
+function ensureEnterpriseRisks(
+  data: RiskExtraction,
+  business: string,
+  location?: string,
+): RiskExtraction {
+  const profile = findEnterpriseProfile(business, location);
+  const seeds = profile
+    ? profile.risks
+    : isEnterpriseBusiness(business, location)
+      ? genericEnterpriseRiskSeeds(business)
+      : genericEnterpriseRiskSeeds(business);
+
+  const injections: RiskFactor[] = [];
+  for (const seed of seeds) {
+    const nameKey = seed.name.toLowerCase();
+    const already =
+      data.risks.some((r) => r.name.toLowerCase() === nameKey) ||
+      (/recession|unemployment|demand/i.test(nameKey) && hasDemandRisk(data.risks)) ||
+      (/dollar|fx|currency/i.test(nameKey) && hasFxRisk(data.risks)) ||
+      (/interest|fed rate|rates? rise/i.test(nameKey) && hasInterestRateRisk(data.risks)) ||
+      (/energy/i.test(nameKey) && hasEnergyRisk(data.risks)) ||
+      (/tariff|trade|antitrust|regulation/i.test(nameKey) && hasTradeOrRegulationRisk(data.risks));
+    if (!already) injections.push({ ...seed });
+  }
+
+  const merged = mergeInjectedRisks(data, injections, stripSmbWeatherRisks);
+  return merged;
 }
 
 function makeRecessionRisk(business: string, location?: string): RiskFactor {
@@ -773,6 +857,7 @@ function normalizeRiskExtraction(
   data: RiskExtraction,
   location?: string,
   business?: string,
+  mode: AppMode = "smb",
 ): RiskExtraction {
   const normalized: RiskExtraction = {
     ...data,
@@ -787,6 +872,24 @@ function normalizeRiskExtraction(
     })),
   };
   const biz = business || data.businessSummary || "";
+
+  if (mode === "enterprise") {
+    const withEnterprise = ensureEnterpriseRisks(normalized, biz, location);
+    return {
+      ...withEnterprise,
+      risks: sortRisksBySeverity(
+        withEnterprise.risks.map((r) => ({
+          ...r,
+          description: simplifyRiskDescription(r.description, {
+            name: r.name,
+            business: biz,
+            location,
+          }),
+        })),
+      ).slice(0, MAX_RISKS),
+    };
+  }
+
   const withDemand = ensureConsumerDemandRisk(normalized, biz, location);
   const withFood = ensureFoodServiceRisks(withDemand, biz, location);
   const withLob = ensureLobExposureRisks(withFood, biz, location);
@@ -809,7 +912,25 @@ function normalizeRiskExtraction(
 function heuristicRisks(input: {
   business: string;
   location?: string;
+  mode?: AppMode;
 }): RiskExtraction {
+  const mode = resolveAppMode(input.mode);
+  if (mode === "enterprise") {
+    const profile = findEnterpriseProfile(input.business, input.location);
+    const seeds = profile
+      ? profile.risks
+      : genericEnterpriseRiskSeeds(input.business);
+    return normalizeRiskExtraction(
+      {
+        businessSummary: input.business.slice(0, 200),
+        risks: seedsToRiskFactors(seeds).slice(0, 5),
+      },
+      input.location,
+      input.business,
+      "enterprise",
+    );
+  }
+
   const text = `${input.business} ${input.location || ""}`.toLowerCase();
   const risks: RiskExtraction["risks"] = [];
 
@@ -1007,6 +1128,7 @@ function heuristicRisks(input: {
     },
     input.location,
     input.business,
+    mode,
   );
 }
 
@@ -1015,25 +1137,42 @@ export async function extractRisks(input: {
   location?: string;
   horizon?: string;
   notional: number;
+  mode?: AppMode;
 }): Promise<RiskExtraction> {
+  const mode = resolveAppMode(input.mode);
   if (!hasLlmKey()) {
     return heuristicRisks(input);
   }
 
   const client = getOpenAI();
-  const prompt = `You are the risk brain for Shield. A user describes ANY business; you list the major risks that matter for that business so we can find Kalshi hedges.
+  const enterpriseBlock =
+    mode === "enterprise"
+      ? `
+MODE: ENTERPRISE (public company / corporate treasury).
+- ALWAYS cover full-stack corporate risks: FX (Dollar Strengthens / EURUSD), Interest Rates Rise, Recession (demand/IT spend/consumer as fits THIS company), Energy Costs Rise when datacenters or heavy ops apply, Trade Tariffs / China regulation / Antitrust when geopolitics or regulation matters.
+- Do NOT invent SMB walk-in weather (Heavy Rain, Cold Weather, Hot Weather) as primary risks for Apple, Microsoft, Salesforce, or similar enterprises.
+- Descriptions: short CFO-plain lines tailored to THIS company (e.g. Apple recession → consumer/iPhone soft; Microsoft → IT/cloud budgets; Salesforce → SaaS seats).
+- searchQuery should target Kalshi macro/FX/Fed/energy/tariff markets — not city rain/temp series.
+`
+      : "";
 
+  const prompt = `You are the risk brain for Shield. A user describes ANY business; you list the major risks that matter for that business so we can find Kalshi hedges.
+${enterpriseBlock}
 Think from scratch for THIS business — do not use a fixed industry template. Ask: what can materially hurt revenue or margins over the horizon?
 
 Scan every category below and INCLUDE each one that clearly applies (skip ones that do not):
 1. Key inputs they buy (beans, food, fuel, parts, commodities, materials)
 2. Energy / utilities (electricity, natural gas, HVAC, power-heavy ops)
-3. Weather / foot traffic (rain, cold, heat, storms — if location or walk-ins matter)
+3. Weather / foot traffic (rain, cold, heat, storms — if location or walk-ins matter)${
+    mode === "enterprise" ? " — SKIP for large enterprises unless explicitly weather-exposed" : ""
+  }
 4. Customer demand (recession, unemployment, fewer customers)
 5. Financing / rates — INCLUDE for most SMBs (cafes, restaurants, car washes, shops, hotels, etc.). Many carry a mortgage or floating-rate loan; Fed hikes raise payments. Skip only for businesses that clearly have no property/debt exposure.
 6. FX / currency (imports, exports, overseas costs or revenue)
 7. Labor costs (if staffing is a big cost)
-8. Elections / policy — ONLY if the user clearly mentions politics, regulation, or elections
+8. Elections / policy — ONLY if the user clearly mentions politics, regulation, or elections${
+    mode === "enterprise" ? " — OR trade/tariffs/antitrust clearly apply to this corporation" : ""
+  }
 
 For cafes, restaurants, car washes, ice cream, retail shops, salons, gyms, outdoor venues, and similar businesses:
 - ALWAYS include "Recession" when demand is cyclical.
@@ -1135,6 +1274,7 @@ Return STRICT JSON:
 Business: ${input.business}
 Location: ${input.location || "unspecified"}
 Horizon: ${input.horizon || "unspecified"}
+Mode: ${mode}
 Dollars to protect: $${input.notional}`;
 
   try {
@@ -1146,7 +1286,9 @@ Dollars to protect: $${input.notional}`;
         {
           role: "system",
           content:
-            "For ANY business, return JSON with major hedgeable risks. Use short plain descriptions tailored to THIS business. Never corporate or AI tone. Named food brands and QSR chains (Chipotle, McDonald's, Starbucks, etc.) are food service — require Food Costs Rise, Recession, Heavy Rain. Follow per-industry ALWAYS-include rules in the user prompt.",
+            mode === "enterprise"
+              ? "For ENTERPRISE corporations, return JSON with major hedgeable corporate risks (FX, rates, recession/demand, energy, trade/regulation). Short CFO-plain descriptions. Do NOT invent SMB weather risks. Follow ALWAYS-include rules in the user prompt."
+              : "For ANY business, return JSON with major hedgeable risks. Use short plain descriptions tailored to THIS business. Never corporate or AI tone. Named food brands and QSR chains (Chipotle, McDonald's, Starbucks, etc.) are food service — require Food Costs Rise, Recession, Heavy Rain. Follow per-industry ALWAYS-include rules in the user prompt.",
         },
         { role: "user", content: prompt },
       ],
@@ -1158,7 +1300,12 @@ Dollars to protect: $${input.notional}`;
       return heuristicRisks(input);
     }
     // Dedupe by simplified name; normalize already sorts high → medium → low
-    const normalized = normalizeRiskExtraction(parsed.data, input.location, input.business);
+    const normalized = normalizeRiskExtraction(
+      parsed.data,
+      input.location,
+      input.business,
+      mode,
+    );
     const seen = new Set<string>();
     normalized.risks = sortRisksBySeverity(
       normalized.risks.filter((r) => {

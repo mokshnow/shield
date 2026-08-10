@@ -36,6 +36,7 @@ export type HedgeRequest = {
   notional: number;
   location?: string;
   horizon?: string;
+  mode?: "smb" | "enterprise";
 };
 
 export type HedgeRecommendation = {
@@ -125,6 +126,7 @@ export async function runHedgePipeline(
       maxTotal: 40,
       horizon: input.horizon,
       location: input.location,
+      mode: input.mode,
     },
   );
 
@@ -136,9 +138,17 @@ export async function runHedgePipeline(
     location: input.location,
     business: input.business,
     availableMarkets: index.markets,
+    mode: input.mode,
   });
 
   const weather = resolveWeatherHub(input.location, input.business, index.markets);
+  const hasWeatherRisk = risks.risks.some((r) =>
+    /rain|snow|weather|storm|cold weather|hot weather|heat|precip|inclement/i.test(
+      `${r.name} ${r.searchQuery}`,
+    ),
+  );
+  const skipWeatherLocationFilter =
+    input.mode === "enterprise" || !hasWeatherRisk;
   const weatherFilterCtx = {
     hub: weather.hub,
     matched: weather.matched,
@@ -198,7 +208,12 @@ export async function runHedgePipeline(
     const market = byTicker.get(hedge.ticker);
     if (!market) continue;
     if (shouldSkipMarket(market)) continue;
-    if (shouldExcludeWrongCityWeatherMarket(market, weatherFilterCtx)) continue;
+    if (
+      !skipWeatherLocationFilter &&
+      shouldExcludeWrongCityWeatherMarket(market, weatherFilterCtx)
+    ) {
+      continue;
+    }
 
     const title = shortenDisplayTitle(market.title, market.yesSubTitle);
     const retrievalRisk =

@@ -44,7 +44,7 @@ export function HedgeForm({ onSubmit, loading }: Props) {
           rows={4}
           value={business}
           onChange={(e) => setBusiness(e.target.value)}
-          placeholder="e.g. Ice cream shop that loses 20% of revenue when temp is below 50 F."
+          placeholder="Ice cream shop that loses 20% of revenue when temp is below 50 F."
         />
       </label>
 
@@ -65,7 +65,7 @@ export function HedgeForm({ onSubmit, loading }: Props) {
           <input
             value={location}
             onChange={(e) => setLocation(e.target.value)}
-            placeholder="e.g. NYC"
+            placeholder="NYC"
           />
         </label>
         <label className="field">

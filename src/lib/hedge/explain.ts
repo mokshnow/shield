@@ -124,6 +124,13 @@ export function hasInternationalExposure(
   riskText?: string,
 ): boolean {
   const blob = `${location || ""} ${business || ""} ${riskText || ""}`;
+  if (
+    /\b(apple|aapl|microsoft|msft|salesforce|crm|oracle|google|amazon|amzn|meta|nvidia|multinational|corporation)\b/i.test(
+      blob,
+    )
+  ) {
+    return true;
+  }
   return /fx|forex|currency|exchange rate|euro|yen|peso|import|export|overseas|international|foreign|global|brazil|china|mexico|europe|\buk\b|canada|australia|asia|emerging market/i.test(
     blob,
   );

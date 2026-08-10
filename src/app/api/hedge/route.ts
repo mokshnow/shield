@@ -8,9 +8,10 @@ export const maxDuration = 120;
 
 const BodySchema = z.object({
   business: z.string().min(10).max(4000),
-  notional: z.number().positive().max(10_000_000),
+  notional: z.number().positive().max(1_000_000_000),
   location: z.string().max(200).optional(),
   horizon: z.string().max(200).optional(),
+  mode: z.enum(["smb", "enterprise"]).optional(),
   risks: RiskExtractionSchema.optional(),
 });
 

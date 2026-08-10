@@ -219,6 +219,72 @@ body::before {
   margin-top: 0;
 }
 
+.mode-toggle {
+  display: inline-flex;
+  gap: 0.35rem;
+  padding: 0.25rem;
+  border: 2px solid var(--line-strong);
+  border-radius: 999px;
+  margin-bottom: 0.35rem;
+  width: fit-content;
+}
+
+.mode-btn {
+  appearance: none;
+  border: none;
+  cursor: pointer;
+  border-radius: 999px;
+  padding: 0.45rem 1rem;
+  font: inherit;
+  font-size: 0.82rem;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  background: transparent;
+  color: var(--muted);
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.mode-btn-active {
+  background: rgba(0, 221, 148, 0.16);
+  color: var(--fog);
+}
+
+.mode-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.suggestion-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin: -0.35rem 0 0.35rem;
+}
+
+.chip {
+  appearance: none;
+  border: 1px solid var(--line-strong);
+  background: transparent;
+  color: var(--fog);
+  border-radius: 999px;
+  padding: 0.35rem 0.75rem;
+  font: inherit;
+  font-size: 0.82rem;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.chip:hover:not(:disabled) {
+  border-color: rgba(0, 221, 148, 0.55);
+  background: rgba(0, 221, 148, 0.08);
+}
+
+.chip:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
 .hedge-form {
   display: grid;
   gap: 1rem;

@@ -372,12 +372,19 @@ function scoreMarket(
 
 export async function retrieveMarketsForRisks(
   risks: { name: string; query: string }[],
-  options?: { topKPerRisk?: number; maxTotal?: number; horizon?: string; location?: string },
+  options?: {
+    topKPerRisk?: number;
+    maxTotal?: number;
+    horizon?: string;
+    location?: string;
+    mode?: "smb" | "enterprise";
+  },
 ): Promise<RetrievedMarket[]> {
   const topK = options?.topKPerRisk ?? 12;
   const maxTotal = options?.maxTotal ?? 40;
   const horizonMonths = parseHorizonMonths(options?.horizon);
   const location = options?.location;
+  const enterpriseMode = options?.mode === "enterprise";
 
   // Keyword retrieval only during hedge requests — per-risk embedding
   // calls add multi-second latency on Gemini free tier.
@@ -397,6 +404,18 @@ export async function retrieveMarketsForRisks(
       .map((market) =>
         scoreMarket(risk.query, market, risk.name, horizonMonths, location),
       )
+      .map((m) => {
+        if (!enterpriseMode) return m;
+        const hay = `${m.title} ${m.ticker}`.toLowerCase();
+        let score = m.score;
+        if (/\brain\b|precip|kxrain|temp|temperature|°/.test(hay) && !isRainRisk && !isTempRisk) {
+          score -= 1.2;
+        }
+        if (/eur|jpy|gbp|fx|dollar|dxy|kxfed|feddecision|effr|recession|unemployment|natgas/.test(hay)) {
+          score += 0.35;
+        }
+        return { ...m, score };
+      })
       .sort((a, b) => b.score - a.score);
 
     // If we have enough near-horizon matches, drop far-dated noise for this risk
@@ -411,7 +430,7 @@ export async function retrieveMarketsForRisks(
     };
 
     // Hard exclude wrong-city rain/temp when hub has local markets in the index
-    if ((isRainRisk || isTempRisk) && (matched || isProxy)) {
+    if ((isRainRisk || isTempRisk) && (matched || isProxy) && !enterpriseMode) {
       shortlist = filterWeatherByLocation(shortlist, weatherCtx);
     }
 

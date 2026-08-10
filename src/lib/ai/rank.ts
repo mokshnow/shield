@@ -172,6 +172,7 @@ type RankContext = {
   horizon?: string;
   risks?: RiskExtraction;
   availableMarkets?: WeatherMarketRef[];
+  mode?: "smb" | "enterprise";
 };
 
 type RankScoringEnv = {
@@ -186,6 +187,7 @@ type RankScoringEnv = {
   wantFxHedge: boolean;
   wantFoodHedge: boolean;
   wantEnergyHedge: boolean;
+  enterpriseMode: boolean;
   horizonMonths: ReturnType<typeof parseHorizonMonths>;
   severityByRisk: Map<string, string>;
   weather: ReturnType<typeof resolveWeatherHub>;
@@ -201,21 +203,27 @@ function buildRankScoringEnv(context?: RankContext): RankScoringEnv {
     .join(" ")
     .toLowerCase();
   const availableMarkets = context?.availableMarkets ?? [];
+  const enterpriseMode = context?.mode === "enterprise";
   return {
     loc,
     riskText,
     wantHikeHedge:
       /hike|rates? go up|floating|interest rates? rise|mortgage|loan|fed rate/i.test(riskText),
     wantDemandHedge: /recession|fewer customers|unemployment|economic slowdown|demand/i.test(riskText),
-    wantColdHedge: /cold weather|temperatures stay cold|low temp|below 50/i.test(riskText),
-    wantHeatHedge: /hot weather|extreme heat|temperatures stay hot|heat wave/i.test(riskText),
-    wantRainHedge: /heavy rain|inclement|\brain\b|precip/i.test(riskText),
+    wantColdHedge:
+      !enterpriseMode && /cold weather|temperatures stay cold|low temp|below 50/i.test(riskText),
+    wantHeatHedge:
+      !enterpriseMode && /hot weather|extreme heat|temperatures stay hot|heat wave/i.test(riskText),
+    wantRainHedge:
+      !enterpriseMode && /heavy rain|inclement|\brain\b|precip/i.test(riskText),
     wantFuelHedge: /diesel|fuel prices|gas prices|gasoline|oil prices|brent|wti|crude/i.test(riskText),
-    wantFxHedge: /euro|yen|pound|currency|fx|forex|exchange|eur\/?usd|usd\/?jpy|gbp\/?usd/i.test(
-      riskText,
-    ),
+    wantFxHedge:
+      /euro|yen|pound|currency|fx|forex|exchange|eur\/?usd|usd\/?jpy|gbp\/?usd|dollar strengthen/i.test(
+        riskText,
+      ),
     wantFoodHedge: /food costs|dairy|milk|grocery|coffee bean/i.test(riskText),
-    wantEnergyHedge: /energy costs|natural gas|natgas|electric|utility|power/i.test(riskText),
+    wantEnergyHedge: /energy costs|natural gas|natgas|electric|utility|power|datacenter/i.test(riskText),
+    enterpriseMode,
     horizonMonths: parseHorizonMonths(context?.horizon),
     severityByRisk: new Map(
       (context?.risks?.risks || []).map((r) => [r.name.toLowerCase(), r.severity] as const),
@@ -229,6 +237,7 @@ function applyWeatherLocationFilter(
   candidates: RetrievedMarket[],
   env: RankScoringEnv,
 ): RetrievedMarket[] {
+  if (env.enterpriseMode) return candidates;
   if (!env.weather.matched && !env.weather.isProxy) return candidates;
   return filterWeatherByLocation(candidates, {
     hub: env.weather.hub,
@@ -261,6 +270,21 @@ export function scoreCandidate(
   });
   const sideAsk = side === "yes" ? c.yesAsk : c.noAsk;
   boost += midStrikeScore(sideAsk);
+  // Enterprise: prefer FX / Fed / macro / energy; demote weather fillers
+  if (e.enterpriseMode) {
+    if (/\brain\b|precip|kxrain|temp|temperature|°|highny|lowt/.test(hay)) boost -= 1.35;
+    if (/eur|jpy|gbp|fx|dollar|dxy|kxeur|kxusd|kxgbp/.test(hay) && e.wantFxHedge) boost += 0.7;
+    if (/kxfed|feddecision|fed hike|federal funds|effr|fomc/.test(hay) && e.wantHikeHedge) {
+      boost += 0.55;
+    }
+    if (/recession|nber|kxrecss|unemployment|u-?3|kxu3|jobless|\bgdp\b|kxgdp|retail/i.test(hay) && e.wantDemandHedge) {
+      boost += 0.55;
+    }
+    if (/natgas|natural gas|electric|utility|kxnatgas/.test(hay) && e.wantEnergyHedge) {
+      boost += 0.45;
+    }
+    if (/tariff|trade|china|antitrust|regulation/.test(hay)) boost += 0.4;
+  }
   if (/austin|texas/.test(e.loc) && /austin|texas|hurcoasttex|dallas|houston|rainaus|raindal|rainhou/.test(hay)) {
     boost += 0.25;
   }
@@ -688,6 +712,7 @@ export async function rankHedges(input: {
   location?: string;
   business?: string;
   availableMarkets?: WeatherMarketRef[];
+  mode?: "smb" | "enterprise";
 }): Promise<RankResponse> {
   if (input.candidates.length === 0) {
     return {
@@ -702,6 +727,7 @@ export async function rankHedges(input: {
     horizon: input.horizon,
     risks: input.risks,
     availableMarkets: input.availableMarkets,
+    mode: input.mode,
   };
 
   if (!hasLlmKey()) {
