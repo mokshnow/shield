@@ -56,8 +56,7 @@ const ENERGY_RISK =
 const FUEL_RISK =
   /diesel|fuel|gasoline|gas prices|oil prices|brent|wti|crude|aaagas/i;
 const UTILITY_ENERGY_RISK = /energy costs|natural gas|natgas|electric|utility|power/i;
-const FOOD_RISK = /food|dairy|coffee|milk|grocery|egg|ingredient/i;
-const INFLATION_RISK = /inflation|cpi|core cpi|core pce|consumer prices?/i;
+const FOOD_RISK = /food|dairy|coffee|milk|grocery/i;
 const FX_RISK =
   /euro|yen|pound|dollar|currency|fx|forex|exchange rate|eur\/?usd|usd\/?jpy|gbp\/?usd/i;
 const COMMODITY_RISK = /gold|silver|copper|corn|wheat|commodity|input prices/i;
@@ -182,22 +181,7 @@ export function isFoodMarket(title: string, ticker = ""): boolean {
   const hay = marketHay(title, ticker);
   const { isTemp, isRain } = classifyMarket(title, ticker);
   if (isTemp || isRain) return false;
-  // Prefer food / grocery / ingredient commodities — not headline CPI alone
-  return /coffee|dairy|milk|corn|grocery|food|egg|wheat|cocoa|kxcoffee|kxeggs|kxegg|kxcorn|kxwheat|kxcocoa|cpifood/.test(
-    hay,
-  );
-}
-
-/** Headline / core CPI & PCE inflation prints — not food-only or Fed rate markets. */
-export function isInflationMarket(title: string, ticker = ""): boolean {
-  const hay = marketHay(title, ticker);
-  const { isTemp, isRain } = classifyMarket(title, ticker);
-  if (isTemp || isRain) return false;
-  if (isRatesMarket(title, ticker) || isDemandMarket(title, ticker)) return false;
-  if (isFoodMarket(title, ticker) && !/cpi|inflation|pce/.test(hay)) return false;
-  return /(?:\bcpi\b|inflation|core cpi|core pce|\bpce\b|kxcpi|kxeconstatcpi|kxcpicore|kxpce|uscpicyear|cpiyoy)/.test(
-    hay,
-  );
+  return /coffee|dairy|milk|corn|grocery|food|kxcoffee/.test(hay);
 }
 
 export function isFxMarket(title: string, ticker = ""): boolean {
@@ -294,9 +278,6 @@ export function marketMatchesRisk(input: {
   if (ENERGY_RISK.test(riskLower)) {
     return riskMatchesEnergyMarket(riskLower, title, ticker);
   }
-  if (INFLATION_RISK.test(riskLower)) {
-    return isInflationMarket(title, ticker);
-  }
   if (FOOD_RISK.test(riskLower)) {
     return isFoodMarket(title, ticker);
   }
@@ -327,9 +308,6 @@ export function marketMatchesRisk(input: {
   }
   if (isFxMarket(title, ticker)) {
     return FX_RISK.test(riskLower);
-  }
-  if (isInflationMarket(title, ticker)) {
-    return INFLATION_RISK.test(riskLower);
   }
   if (isFoodMarket(title, ticker)) {
     return FOOD_RISK.test(riskLower);

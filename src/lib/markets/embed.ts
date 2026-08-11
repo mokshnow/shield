@@ -248,7 +248,7 @@ function keywordScore(
   ) {
     score += 0.45;
   }
-  if (/coffee|kxcoffee|egg|kxeggs|kxegg/.test(query) && /coffee|kxcoffee|egg|kxeggs|kxegg/.test(hay)) {
+  if (/coffee|kxcoffee/.test(query) && /coffee|kxcoffee/.test(hay)) {
     score += 0.55;
   }
   if (
@@ -261,45 +261,12 @@ function keywordScore(
   ) {
     score += 0.45;
   }
-  // Inflation / CPI prints
-  if (
-    /inflation|cpi|core cpi|core pce|consumer prices?|kxcpi|kxpce/.test(query) &&
-    /cpi|inflation|pce|kxcpi|kxeconstatcpi|kxcpicore|kxpce|uscpicyear/.test(hay)
-  ) {
-    score += 0.55;
+  // Food / dairy — prefer grocery/food, not Fed CPI prints
+  if (/food|dairy|milk|grocery/.test(query) && /food|dairy|milk|grocery|coffee|corn/.test(hay)) {
+    score += 0.25;
   }
-  // Prefer threshold "rise more than / above" CPI markets over exact MoM buckets
-  if (
-    /inflation|cpi|core cpi|core pce|consumer prices?/.test(query) &&
-    /rise more than|above|over/.test(hay) &&
-    /cpi|inflation|pce/.test(hay)
-  ) {
-    score += 0.2;
-  }
-  if (
-    /inflation|cpi|core cpi|core pce|consumer prices?/.test(query) &&
-    /exactly|econstatcpi/.test(hay)
-  ) {
-    score -= 0.25;
-  }
-  // Food / dairy — prefer grocery/food/eggs, not Fed CPI prints
-  if (
-    /food|dairy|milk|grocery|egg|coffee|corn|wheat|cocoa/.test(query) &&
-    /food|dairy|milk|grocery|coffee|corn|egg|wheat|cocoa/.test(hay)
-  ) {
-    score += 0.35;
-  }
-  if (/food|dairy|milk|grocery|egg/.test(query) && /kxfed|feddecision|federal funds|election/.test(hay)) {
+  if (/food|dairy|milk|grocery/.test(query) && /kxfed|feddecision|federal funds|election/.test(hay)) {
     score -= 0.5;
-  }
-  // Food risk should not pull headline CPI when ingredient markets exist
-  if (
-    /food|dairy|milk|grocery|egg|coffee/.test(query) &&
-    !/inflation|cpi|pce/.test(query) &&
-    /(?:\bcpi\b|inflation|pce|kxcpi|kxeconstatcpi)/.test(hay) &&
-    !/food|egg|coffee|dairy|grocery/.test(hay)
-  ) {
-    score -= 0.4;
   }
   // FX risk queries must not retrieve macro/weather/commodity fillers
   if (
