@@ -88,7 +88,7 @@ export function pickHedgeSide(
   const hurtByFxWeakUsd =
     /weak(er)? dollar|usd (fall|down|weaken)|foreign currency strong|yen rise|euro rise|export/i.test(riskBlob);
   const hurtByCommodityUp =
-    /commodity prices? rise|oil (up|rise|higher)|gas (up|rise|higher)|cost(s)? rise|more expensive|input cost/i.test(
+    /commodity prices? rise|oil (up|rise|higher)|gas (up|rise|higher)|cost(s)? rise|prices? rise|more expensive|input cost|inflation|cpi/i.test(
       riskBlob,
     );
   const hurtByCommodityDown =
@@ -132,8 +132,10 @@ export function pickHedgeSide(
   const isFx = /eur\/?usd|usd\/?jpy|gbp\/?usd|aud\/?usd|fx|peso|yen|euro|pound|exchange/i.test(hay);
   const isFxAbove = isFx && /above|over/i.test(hay);
   const isCommodity =
-    /brent|wti|crude|oil|gold|silver|copper|coffee|corn|diesel|gasoline|nat ?gas|gas price/i.test(hay);
-  const isCommodityAbove = isCommodity && /above|over/i.test(hay);
+    /brent|wti|crude|oil|gold|silver|copper|coffee|corn|egg|wheat|cocoa|diesel|gasoline|nat ?gas|gas price|cpi|inflation|pce/i.test(
+      hay,
+    );
+  const isCommodityAbove = isCommodity && /above|over|rise more than|rise by more than/i.test(hay);
 
   if (hurtByHike && (isHold || isCut)) return "no";
   if (hurtByHike && (isHike || isFundsAbove)) return "yes";

@@ -4,11 +4,7 @@ import { useState, type FormEvent } from "react";
 import { HedgeResults } from "@/components/HedgeResults";
 import { ShieldLogo } from "@/components/ShieldLogo";
 import type { RiskExtraction } from "@/lib/ai/risks";
-import {
-  ENTERPRISE_PROFILES,
-  SMB_SUGGESTIONS,
-  type AppMode,
-} from "@/lib/enterprise/profiles";
+import { SMB_SUGGESTIONS } from "@/lib/enterprise/profiles";
 import type { HedgeResponse } from "@/lib/hedge/pipeline";
 
 type Step = "pick" | "risks" | "hedges";
@@ -28,12 +24,9 @@ function formatMoneyInput(raw: string): string {
 }
 
 /** Turn a short line-of-business into a prompt Gemini can analyze. */
-function toBusinessPrompt(line: string, mode: AppMode): string {
+function toBusinessPrompt(line: string): string {
   const t = line.trim();
   if (t.length >= 40) return t;
-  if (mode === "enterprise") {
-    return `${t} corporation. Identify the main hedgeable corporate risks this enterprise typically faces (FX, rates, demand, energy, trade/regulation).`;
-  }
   return `${t} business. Identify the main hedgeable risks this line of business typically faces.`;
 }
 
@@ -44,7 +37,6 @@ function horizonLabel(months: string): string | undefined {
 }
 
 export function ShieldApp() {
-  const [mode, setMode] = useState<AppMode>("smb");
   const [businessLine, setBusinessLine] = useState("");
   const [notional, setNotional] = useState("");
   const [location, setLocation] = useState("");
@@ -56,8 +48,6 @@ export function ShieldApp() {
   const [risks, setRisks] = useState<RiskExtraction | null>(null);
   const [result, setResult] = useState<HedgeResponse | null>(null);
 
-  const suggestions = mode === "enterprise" ? ENTERPRISE_PROFILES.map((p) => p.label) : [...SMB_SUGGESTIONS];
-
   function startOver() {
     setStep("pick");
     setRisks(null);
@@ -65,27 +55,14 @@ export function ShieldApp() {
     setError(null);
   }
 
-  function switchMode(next: AppMode) {
-    if (next === mode) return;
-    setMode(next);
-    setBusinessLine("");
-    setLocation("");
-    setNotional("");
-    setRisks(null);
-    setResult(null);
-    setError(null);
-    setStep("pick");
-  }
-
   function requestBody(includeRisks = false) {
     const amount = Number(notional.replace(/[,$]/g, ""));
     return {
-      business: toBusinessPrompt(businessLine, mode),
+      business: toBusinessPrompt(businessLine),
       notional: amount,
-      // Enterprise is global/corporate — no city location in the form
-      location: mode === "enterprise" ? undefined : location.trim() || undefined,
+      location: location.trim() || undefined,
       horizon: horizonLabel(horizon),
-      mode,
+      mode: "smb" as const,
       ...(includeRisks && risks ? { risks } : {}),
     };
   }
@@ -154,43 +131,20 @@ export function ShieldApp() {
         <div className="panel hero-form">
           {step === "pick" && (
             <form className="hedge-form" onSubmit={handleSeeRisks}>
-              <div className="mode-toggle" role="group" aria-label="Business mode">
-                <button
-                  type="button"
-                  className={mode === "smb" ? "mode-btn mode-btn-active" : "mode-btn"}
-                  onClick={() => switchMode("smb")}
-                  disabled={loadingRisks}
-                >
-                  SMB
-                </button>
-                <button
-                  type="button"
-                  className={mode === "enterprise" ? "mode-btn mode-btn-active" : "mode-btn"}
-                  onClick={() => switchMode("enterprise")}
-                  disabled={loadingRisks}
-                >
-                  Enterprise
-                </button>
-              </div>
-
               <label className="field">
-                <span>{mode === "enterprise" ? "Company" : "Line of business"}</span>
+                <span>Line of business</span>
                 <input
                   required
                   minLength={2}
                   list="business-lines"
                   value={businessLine}
                   onChange={(e) => setBusinessLine(e.target.value)}
-                  placeholder={
-                    mode === "enterprise"
-                      ? "Apple, Microsoft, Salesforce"
-                      : "Car Wash, Trucking, Ice Cream"
-                  }
+                  placeholder="Car Wash, Trucking, Ice Cream"
                   autoComplete="organization-title"
                   disabled={loadingRisks}
                 />
                 <datalist id="business-lines">
-                  {suggestions.map((label) => (
+                  {SMB_SUGGESTIONS.map((label) => (
                     <option key={label} value={label} />
                   ))}
                 </datalist>
@@ -203,23 +157,21 @@ export function ShieldApp() {
                   inputMode="numeric"
                   value={notional}
                   onChange={(e) => setNotional(formatMoneyInput(e.target.value))}
-                  placeholder={mode === "enterprise" ? "1,000,000,000" : "5,000"}
+                  placeholder="5,000"
                   disabled={loadingRisks}
                 />
               </label>
 
               <div className="field-row">
-                {mode === "smb" && (
-                  <label className="field">
-                    <span>Location</span>
-                    <input
-                      value={location}
-                      onChange={(e) => setLocation(e.target.value)}
-                      placeholder="NYC"
-                      disabled={loadingRisks}
-                    />
-                  </label>
-                )}
+                <label className="field">
+                  <span>Location</span>
+                  <input
+                    value={location}
+                    onChange={(e) => setLocation(e.target.value)}
+                    placeholder="NYC"
+                    disabled={loadingRisks}
+                  />
+                </label>
                 <label className="field">
                   <span>Horizon (Months)</span>
                   <select

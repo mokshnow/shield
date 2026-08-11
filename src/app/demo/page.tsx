@@ -1,6 +1,6 @@
 import { redirect } from "next/navigation";
 
-/** Demo flow is now the main app. */
+/** Strategy builder demo. */
 export default function DemoPage() {
-  redirect("/");
+  redirect("/demo/strategy");
 }
